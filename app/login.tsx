@@ -33,9 +33,10 @@ import { LinearGradient } from 'expo-linear-gradient'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { API_BASE_URL } from '../lib/api'
+import { loadSession, setSession } from '../lib/session'
 
 // ── Réglages ──────────────────────────────────────────
-const HOME_ROUTE = '/' // route affichée après connexion — à adapter
+const HOME_ROUTE = '/home' // route affichée après connexion
 
 const COLORS = {
   bg:     '#08080E',
@@ -135,10 +136,9 @@ async function callLogin<T>(body: Record<string, unknown>): Promise<ApiResult<T>
   }
 }
 
-// Point d'accroche : c'est ici que la session (access_token,
-// refresh_token) sera enregistrée une fois le stockage choisi.
-function saveSession(_auth: LoginResponse): void {
-  // à brancher
+// Enregistre la session dans AsyncStorage (lib/session.ts)
+async function saveSession(auth: LoginResponse): Promise<void> {
+  await setSession(auth.session)
 }
 
 async function checkUsernameRequest(username: string) {
@@ -150,7 +150,7 @@ async function checkUsernameRequest(username: string) {
 
 async function loginRequest(email: string, password: string) {
   const r = await callLogin<LoginResponse>({ action: 'login', email, password })
-  if (r.ok) saveSession(r.data)
+  if (r.ok) await saveSession(r.data)
   return r
 }
 
@@ -161,7 +161,7 @@ async function registerRequest(username: string, email: string, password: string
     email,
     password,
   })
-  if (r.ok && 'session' in r.data) saveSession(r.data)
+  if (r.ok && 'session' in r.data) await saveSession(r.data)
   return r
 }
 
@@ -316,6 +316,17 @@ export default function LoginScreen() {
   const shakeStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: shake.value }],
   }))
+
+  // Déjà connecté (session retrouvée dans AsyncStorage) → direct au home
+  useEffect(() => {
+    let active = true
+    loadSession().then((session) => {
+      if (active && session) router.replace(HOME_ROUTE as any)
+    })
+    return () => {
+      active = false
+    }
+  }, [router])
 
   // Vérification du pseudo en direct (inscription uniquement)
   useEffect(() => {
