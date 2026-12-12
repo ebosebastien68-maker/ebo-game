@@ -1,12 +1,14 @@
 // =====================================================
 // ÉCRAN DE PRÉSENTATION — plateforme de jeux de guerre
-// Fichier : app/presentation.tsx (Expo Router)
+// Fichier : app/index.tsx (Expo Router)
+// Si une session existe déjà (AsyncStorage) → redirection auto vers /home
 // Dépendances déjà présentes : react-native-reanimated,
 // expo-linear-gradient, expo-router, react-native-safe-area-context
 // =====================================================
 
-import React, { useEffect } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
+  ActivityIndicator,
   Text,
   View,
   Pressable,
@@ -31,6 +33,7 @@ import Animated, {
 import { LinearGradient } from 'expo-linear-gradient'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { loadSession } from '../lib/session'
 
 // ── Palette ───────────────────────────────────────────
 const COLORS = {
@@ -145,6 +148,9 @@ export default function PresentationScreen() {
   const router  = useRouter()
   const scrollY = useSharedValue(0)
 
+  // true tant qu'on ne sait pas s'il existe une session
+  const [checking, setChecking] = useState(true)
+
   const onScroll = useAnimatedScrollHandler((e) => {
     scrollY.value = e.contentOffset.y
   })
@@ -181,7 +187,29 @@ export default function PresentationScreen() {
     width: `${fill.value}%`,
   }))
 
+  // Session déjà présente → direct au home, sinon on affiche la présentation
+  useEffect(() => {
+    let active = true
+    loadSession().then((session) => {
+      if (!active) return
+      if (session) router.replace('/home' as any)
+      else setChecking(false)
+    })
+    return () => {
+      active = false
+    }
+  }, [router])
+
   const goJoin = () => router.push('/login' as any)
+
+  // Écran d'attente (évite d'afficher la présentation avant la redirection)
+  if (checking) {
+    return (
+      <View style={styles.splash}>
+        <ActivityIndicator color={COLORS.orange} size="large" />
+      </View>
+    )
+  }
 
   return (
     <View style={styles.root}>
@@ -304,6 +332,12 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: COLORS.bg,
+  },
+  splash: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 
   // Hero
