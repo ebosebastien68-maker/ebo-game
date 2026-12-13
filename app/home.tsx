@@ -32,6 +32,7 @@ import { LinearGradient } from 'expo-linear-gradient'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { API_BASE_URL } from '../lib/api'
+import RunDetails from '../components/RunDetails'
 import { clearSession, getSession, loadSession, setSession, Session } from '../lib/session'
 
 // ── Palette ───────────────────────────────────────────
@@ -90,6 +91,7 @@ type RunDetail = {
   run_number:  number
   name:        string
   description: string | null
+  stake_points: number
   status:      StatusKind
   my_status:   'registered' | 'playing' | 'completed' | 'eliminated' | null
   score:       number
@@ -313,6 +315,7 @@ export default function HomeScreen() {
   const [busyKey, setBusyKey]       = useState<string | null>(null)
   const [confirmKey, setConfirmKey] = useState<string | null>(null)
   const [message, setMessage]       = useState<Message | null>(null)
+  const [activeRunId, setActiveRunId] = useState<string | null>(null)
 
   // Transfert de points entre les deux soldes
   const [transferOpen, setTransferOpen]       = useState(false)
@@ -661,12 +664,19 @@ export default function HomeScreen() {
                 const canRegister = r.status === 'open' && entered && r.my_status === null
 
                 return (
-                  <View key={r.id} style={styles.runBlock}>
+                  <Pressable
+                    key={r.id}
+                    onPress={() => setActiveRunId(r.id)}
+                    style={styles.runBlock}
+                  >
                     <Text style={[styles.subMeta, { color: STATUS_COLOR[r.status] }]}>
                       RUN {r.run_number} · {STATUS_LABEL[r.status]}
                     </Text>
                     <Text style={styles.subTitle}>{r.name}</Text>
                     {r.description ? <Text style={styles.subText}>{r.description}</Text> : null}
+                    <Text style={styles.runStake}>
+                      Points en jeu : {formatNumber(r.stake_points)}
+                    </Text>
 
                     {r.my_status ? (
                       <Text style={styles.myOk}>● {RUN_MY_LABEL[r.my_status]}</Text>
@@ -704,7 +714,9 @@ export default function HomeScreen() {
                         Entre dans la partie pour t’inscrire à ce run.
                       </Text>
                     ) : null}
-                  </View>
+
+                    <Text style={styles.openRun}>Ouvrir le run ›</Text>
+                  </Pressable>
                 )
               })}
             </View>
@@ -1016,6 +1028,17 @@ export default function HomeScreen() {
           </>
         ) : null}
       </Animated.ScrollView>
+
+      {/* ── Écran du run (composant enfant) ───────── */}
+      {activeRunId ? (
+        <RunDetails
+          runId={activeRunId}
+          onClose={() => setActiveRunId(null)}
+          onChanged={() => {
+            if (expanded) fetchDetail(expanded)
+          }}
+        />
+      ) : null}
     </View>
   )
 }
@@ -1324,6 +1347,19 @@ const styles = StyleSheet.create({
   hint: {
     marginTop: 6,
     opacity: 0.8,
+  },
+  runStake: {
+    color: COLORS.gold,
+    fontSize: 13,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  openRun: {
+    color: COLORS.orange,
+    fontSize: 13,
+    fontWeight: '800',
+    marginTop: 10,
   },
   runBlock: {
     marginTop: 14,
