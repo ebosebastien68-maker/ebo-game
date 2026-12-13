@@ -35,6 +35,7 @@ import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { API_BASE_URL } from '../lib/api'
 import { clearSession, getSession, loadSession, setSession, Session } from '../lib/session'
+import { TABS } from './tabs'
 
 // ── Réglages ──────────────────────────────────────────
 const COLORS = {
@@ -64,6 +65,7 @@ type RunInfo = {
     description:  string | null
     status:       StatusKind
     stake_points: number
+    tab:          string | null
   }
   part: {
     id:                    string
@@ -198,6 +200,7 @@ export default function RunDetails({ runId, onClose, onChanged }: Props) {
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError]           = useState<string | null>(null)
   const [registering, setRegistering] = useState(false)
+  const [inGame, setInGame]         = useState(false)
   const [message, setMessage]       = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
 
   // Animation du nombre de points en jeu
@@ -295,6 +298,17 @@ export default function RunDetails({ runId, onClose, onChanged }: Props) {
     onChanged?.()
   }
 
+  // Jeu (tab) choisi par l'administrateur pour ce run
+  const tabEntry = info?.run.tab ? TABS[info.run.tab] : undefined
+  const TabComponent = tabEntry?.component
+
+  // Entrée possible : run ouvert et joueur inscrit
+  const canEnter =
+    !!info &&
+    info.run.status === 'open' &&
+    info.me !== null &&
+    (info.me.status === 'registered' || info.me.status === 'playing')
+
   const canRegister =
     !!info &&
     info.run.status === 'open' &&
@@ -306,9 +320,17 @@ export default function RunDetails({ runId, onClose, onChanged }: Props) {
       visible
       animationType="slide"
       presentationStyle="fullScreen"
-      onRequestClose={onClose}
+      onRequestClose={() => (inGame ? setInGame(false) : onClose())}
       statusBarTranslucent
     >
+      {inGame && TabComponent && info ? (
+        <TabComponent
+          runId={info.run.id}
+          runName={info.run.name}
+          stakePoints={info.run.stake_points}
+          onClose={() => setInGame(false)}
+        />
+      ) : (
       <View style={styles.root}>
         <Animated.ScrollView
           showsVerticalScrollIndicator={false}
@@ -441,20 +463,49 @@ export default function RunDetails({ runId, onClose, onChanged }: Props) {
               </Animated.View>
 
               {/* ── LE JEU ─────────────────────────── */}
-              {/* Emplacement du jeu : il sera chargé ici à partir des
-                  informations du run (type de jeu, configuration). */}
               <Animated.View entering={FadeInDown.delay(450).duration(500)} style={styles.band}>
                 <Text style={styles.sectionLabel}>LE JEU</Text>
-                <View style={styles.gameZone}>
-                  <Text style={styles.gamePlaceholder}>
-                    Le jeu sera chargé ici.
+
+                {!info.run.tab ? (
+                  <Text style={styles.bodyText}>
+                    Aucun jeu n’a encore été défini pour ce run.
                   </Text>
-                </View>
+                ) : !tabEntry ? (
+                  <Text style={styles.bodyText}>
+                    Ce jeu n’est pas disponible dans cette version de l’application.
+                  </Text>
+                ) : (
+                  <>
+                    <Text style={styles.gameName}>{tabEntry.name}</Text>
+
+                    {canEnter ? (
+                      <Pressable onPress={() => setInGame(true)} style={styles.registerWrap}>
+                        <LinearGradient
+                          colors={[COLORS.red, COLORS.orange]}
+                          start={{ x: 0, y: 0 }}
+                          end={{ x: 1, y: 0 }}
+                          style={styles.registerButton}
+                        >
+                          <Text style={styles.registerText}>Entrer</Text>
+                        </LinearGradient>
+                      </Pressable>
+                    ) : (
+                      <Text style={styles.hint}>
+                        {info.run.status !== 'open'
+                          ? 'Ce run n’est pas ouvert.'
+                          : !info.me
+                            ? 'Inscris-toi au run pour pouvoir entrer.'
+                            : 'Entrée indisponible pour ton statut actuel.'}
+                      </Text>
+                    )}
+                  </>
+                )}
               </Animated.View>
             </>
           ) : null}
         </Animated.ScrollView>
       </View>
+      )}
     </Modal>
   )
 }
@@ -621,6 +672,13 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
     letterSpacing: 0.5,
+  },
+
+  gameName: {
+    color: COLORS.text,
+    fontSize: 20,
+    lineHeight: 26,
+    fontWeight: '800',
   },
 
   // Zone du jeu
