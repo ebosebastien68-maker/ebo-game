@@ -2,7 +2,8 @@
 // ÉCRAN HOME — app/home.tsx (Expo Router)
 // Dépendances déjà présentes : react-native-reanimated,
 // expo-linear-gradient, expo-router, react-native-safe-area-context
-// Appelle la route /home du backend (action get_home)
+// Appelle la route /home du backend :
+//   get_home · get_session · join_session · enter_part · register_run
 // =====================================================
 
 import React, { useCallback, useEffect, useState } from 'react'
@@ -56,12 +57,14 @@ type Profile = {
   passive_points: number
 }
 
+type StatusKind = 'draft' | 'open' | 'closed' | 'finished'
+
 type SessionItem = {
   id:                    string
   name:                  string
   description:           string | null
   entry_points_required: number
-  status:                'draft' | 'open' | 'closed' | 'finished'
+  status:                StatusKind
   admitted:              boolean
 }
 
@@ -80,6 +83,35 @@ type HomeData = {
   sessions:     SessionItem[]
   transactions: Transaction[]
 }
+
+type RunDetail = {
+  id:          string
+  run_number:  number
+  name:        string
+  description: string | null
+  status:      StatusKind
+  my_status:   'registered' | 'playing' | 'completed' | 'eliminated' | null
+  score:       number
+  kills:       number
+  deaths:      number
+}
+
+type PartDetail = {
+  id:                    string
+  part_number:           number
+  name:                  string
+  minimum_active_points: number
+  status:                'locked' | 'open' | 'closed'
+  my_status:             'pending' | 'eligible' | 'blocked' | 'admitted' | null
+  runs:                  RunDetail[]
+}
+
+type DetailState =
+  | { state: 'loading' }
+  | { state: 'error'; error: string }
+  | { state: 'ready'; parts: PartDetail[] }
+
+type Message = { kind: 'ok' | 'error'; text: string }
 
 type ApiResult<T> =
   | { ok: true;  data: T }
@@ -163,22 +195,41 @@ function formatDate(iso: string): string {
   return d.toLocaleDateString('fr-FR', { day: '2-digit', month: 'short' })
 }
 
-const STATUS_LABEL: Record<SessionItem['status'], string> = {
+const STATUS_LABEL: Record<StatusKind, string> = {
   open:     'OUVERTE',
   closed:   'FERMÉE',
   finished: 'TERMINÉE',
   draft:    'BROUILLON',
 }
 
-const STATUS_COLOR: Record<SessionItem['status'], string> = {
+const STATUS_COLOR: Record<StatusKind, string> = {
   open:     COLORS.ok,
   closed:   COLORS.orange,
   finished: COLORS.muted,
   draft:    COLORS.muted,
 }
 
-const STATUS_ORDER: Record<SessionItem['status'], number> = {
+const STATUS_ORDER: Record<StatusKind, number> = {
   open: 0, closed: 1, finished: 2, draft: 3,
+}
+
+const PART_STATUS_LABEL: Record<PartDetail['status'], string> = {
+  locked: 'VERROUILLÉE',
+  open:   'OUVERTE',
+  closed: 'FERMÉE',
+}
+
+const PART_STATUS_COLOR: Record<PartDetail['status'], string> = {
+  locked: COLORS.muted,
+  open:   COLORS.ok,
+  closed: COLORS.orange,
+}
+
+const RUN_MY_LABEL: Record<NonNullable<RunDetail['my_status']>, string> = {
+  registered: 'INSCRIT',
+  playing:    'EN COURS',
+  completed:  'TERMINÉ',
+  eliminated: 'ÉLIMINÉ',
 }
 
 // ── Compteur animé ────────────────────────────────────
@@ -207,6 +258,44 @@ function CountUp({ value, style }: { value: number; style: any }) {
   )
 }
 
+// ── Bouton d'action compact ───────────────────────────
+function ActionButton({
+  label,
+  onPress,
+  disabled,
+  danger,
+  primary,
+}: {
+  label: string
+  onPress: () => void
+  disabled?: boolean
+  danger?: boolean
+  primary?: boolean
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      style={[
+        styles.actionButton,
+        primary && styles.actionButtonPrimary,
+        danger && styles.actionButtonDanger,
+        disabled && styles.actionButtonDisabled,
+      ]}
+    >
+      <Text
+        style={[
+          styles.actionText,
+          primary && styles.actionTextPrimary,
+          danger && styles.actionTextDanger,
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  )
+}
+
 // ── Écran ─────────────────────────────────────────────
 export default function HomeScreen() {
   const insets = useSafeAreaInsets()
@@ -216,6 +305,13 @@ export default function HomeScreen() {
   const [loading, setLoading]       = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError]           = useState<string | null>(null)
+
+  // Parties / runs
+  const [expanded, setExpanded]     = useState<string | null>(null)
+  const [details, setDetails]       = useState<Record<string, DetailState>>({})
+  const [busyKey, setBusyKey]       = useState<string | null>(null)
+  const [confirmKey, setConfirmKey] = useState<string | null>(null)
+  const [message, setMessage]       = useState<Message | null>(null)
 
   // Animation de l'avatar
   const pulse = useSharedValue(0)
@@ -241,28 +337,42 @@ export default function HomeScreen() {
     router.replace(LOGIN_ROUTE as any)
   }, [router])
 
-  const load = useCallback(
-    async (isRefresh: boolean) => {
+  // Requête authentifiée : token ajouté, un refresh puis un seul nouvel essai sur 401.
+  // Renvoie null si la session est perdue (retour à la connexion déjà déclenché).
+  const authed = useCallback(
+    async function <T>(
+      path: string,
+      body: Record<string, unknown>
+    ): Promise<ApiResult<T> | null> {
       const s = await loadSession()
       if (!s) {
         router.replace(LOGIN_ROUTE as any)
-        return
+        return null
       }
 
-      if (!isRefresh) setLoading(true)
-      setError(null)
+      let r = await request<T>(path, body, s.access_token)
 
-      let r = await request<HomeData>('/home', { action: 'get_home' }, s.access_token)
-
-      // Token expiré : un refresh puis un seul nouvel essai
       if (!r.ok && r.status === 401) {
         const token = await refreshTokens()
         if (!token) {
           await goLogin()
-          return
+          return null
         }
-        r = await request<HomeData>('/home', { action: 'get_home' }, token)
+        r = await request<T>(path, body, token)
       }
+
+      return r
+    },
+    [router, goLogin]
+  )
+
+  const load = useCallback(
+    async (isRefresh: boolean) => {
+      if (!isRefresh) setLoading(true)
+      setError(null)
+
+      const r = await authed<HomeData>('/home', { action: 'get_home' })
+      if (!r) return
 
       if (r.ok) setData(r.data)
       else setError(r.error)
@@ -270,7 +380,7 @@ export default function HomeScreen() {
       setLoading(false)
       setRefreshing(false)
     },
-    [router, goLogin]
+    [authed]
   )
 
   useEffect(() => {
@@ -279,7 +389,98 @@ export default function HomeScreen() {
 
   const onRefresh = () => {
     setRefreshing(true)
+    setMessage(null)
     load(true)
+    if (expanded) fetchDetail(expanded)
+  }
+
+  // Parties et runs d'une session (joueur admis)
+  const fetchDetail = useCallback(
+    async (sessionId: string) => {
+      setDetails((prev) => ({ ...prev, [sessionId]: { state: 'loading' } }))
+
+      const r = await authed<{ success: true; parts: PartDetail[] }>('/home', {
+        action: 'get_session',
+        session_id: sessionId,
+      })
+      if (!r) return
+
+      setDetails((prev) => ({
+        ...prev,
+        [sessionId]: r.ok
+          ? { state: 'ready', parts: r.data.parts }
+          : { state: 'error', error: r.error },
+      }))
+    },
+    [authed]
+  )
+
+  const toggleSession = (sessionId: string) => {
+    setMessage(null)
+    if (expanded === sessionId) {
+      setExpanded(null)
+      return
+    }
+    setExpanded(sessionId)
+    fetchDetail(sessionId)
+  }
+
+  // S'inscrire à une session (débit des points actifs d'entrée)
+  const joinSession = async (s: SessionItem) => {
+    if (busyKey) return
+    setMessage(null)
+
+    // Une session payante demande une seconde pression de confirmation
+    const key = `join:${s.id}`
+    if (s.entry_points_required > 0 && confirmKey !== key) {
+      setConfirmKey(key)
+      return
+    }
+    setConfirmKey(null)
+
+    setBusyKey(key)
+    const r = await authed<{ success: true; charged: number }>('/home', {
+      action: 'join_session',
+      session_id: s.id,
+    })
+    setBusyKey(null)
+    if (!r) return
+
+    if (!r.ok) {
+      setMessage({ kind: 'error', text: r.error })
+      await load(true)
+      return
+    }
+
+    setMessage({
+      kind: 'ok',
+      text:
+        r.data.charged > 0
+          ? `Inscription confirmée : ${formatNumber(r.data.charged)} points actifs débités.`
+          : 'Inscription confirmée.',
+    })
+    await load(true)
+    setExpanded(s.id)
+    fetchDetail(s.id)
+  }
+
+  // Entrer dans une partie / s'inscrire à un run
+  const playerAction = async (
+    sessionId: string,
+    key: string,
+    body: Record<string, unknown>,
+    okText: string
+  ) => {
+    if (busyKey) return
+    setMessage(null)
+    setBusyKey(key)
+
+    const r = await authed<{ success: true }>('/home', body)
+    setBusyKey(null)
+    if (!r) return
+
+    setMessage(r.ok ? { kind: 'ok', text: okText } : { kind: 'error', text: r.error })
+    await fetchDetail(sessionId)
   }
 
   const logout = async () => {
@@ -292,11 +493,150 @@ export default function HomeScreen() {
     router.replace(LOGIN_ROUTE as any)
   }
 
-  const profile  = data?.profile
+  const profile   = data?.profile
   const isSupreme = profile?.role === 'supreme'
-  const sessions = data
-    ? [...data.sessions].sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status])
+  const sessions  = data
+    ? [...data.sessions].sort(
+        (a, b) =>
+          STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
+          Number(b.admitted) - Number(a.admitted)
+      )
     : []
+
+  // ── Détail d'une session : parties et runs ──────────
+  const renderDetail = (s: SessionItem) => {
+    const d = details[s.id]
+
+    if (!d || d.state === 'loading') {
+      return (
+        <View style={styles.inlineState}>
+          <ActivityIndicator color={COLORS.orange} />
+        </View>
+      )
+    }
+
+    if (d.state === 'error') {
+      return (
+        <View style={styles.inlineState}>
+          <Text style={styles.errorText}>{d.error}</Text>
+          <Pressable onPress={() => fetchDetail(s.id)} style={styles.retry}>
+            <Text style={styles.retryText}>Réessayer</Text>
+          </Pressable>
+        </View>
+      )
+    }
+
+    if (d.parts.length === 0) {
+      return <Text style={[styles.subText, styles.detailTop]}>Aucune partie pour le moment.</Text>
+    }
+
+    return (
+      <Animated.View entering={FadeIn.duration(250)}>
+        {d.parts.map((p) => {
+          const entered = p.my_status === 'admitted'
+          const canEnter = p.status === 'open' && !entered && s.status === 'open'
+          const partKey  = `part:${p.id}`
+
+          return (
+            <View key={p.id} style={styles.subBlock}>
+              <Text style={[styles.subMeta, { color: PART_STATUS_COLOR[p.status] }]}>
+                PARTIE {p.part_number} · {PART_STATUS_LABEL[p.status]}
+              </Text>
+              <Text style={styles.subTitle}>{p.name}</Text>
+              <Text style={styles.subText}>
+                {p.minimum_active_points > 0
+                  ? `Minimum : ${formatNumber(p.minimum_active_points)} points actifs`
+                  : 'Aucun minimum de points'}
+              </Text>
+
+              {entered ? <Text style={styles.myOk}>● Tu es dans cette partie</Text> : null}
+              {p.my_status === 'blocked' ? (
+                <Text style={styles.myBlocked}>● Accès refusé : points actifs insuffisants</Text>
+              ) : null}
+
+              {canEnter ? (
+                <View style={styles.actions}>
+                  <ActionButton
+                    primary
+                    label={p.my_status === 'blocked' ? 'Réessayer d’entrer' : 'Entrer'}
+                    disabled={busyKey === partKey}
+                    onPress={() =>
+                      playerAction(
+                        s.id,
+                        partKey,
+                        { action: 'enter_part', part_id: p.id },
+                        'Tu es entré dans la partie.'
+                      )
+                    }
+                  />
+                  {busyKey === partKey ? (
+                    <ActivityIndicator color={COLORS.orange} style={styles.actionSpinner} />
+                  ) : null}
+                </View>
+              ) : null}
+
+              {/* Runs */}
+              {p.status !== 'locked' && p.runs.length === 0 ? (
+                <Text style={[styles.subText, styles.noRun]}>Aucun run pour le moment.</Text>
+              ) : null}
+
+              {p.runs.map((r) => {
+                const runKey = `run:${r.id}`
+                const canRegister = r.status === 'open' && entered && r.my_status === null
+
+                return (
+                  <View key={r.id} style={styles.runBlock}>
+                    <Text style={[styles.subMeta, { color: STATUS_COLOR[r.status] }]}>
+                      RUN {r.run_number} · {STATUS_LABEL[r.status]}
+                    </Text>
+                    <Text style={styles.subTitle}>{r.name}</Text>
+                    {r.description ? <Text style={styles.subText}>{r.description}</Text> : null}
+
+                    {r.my_status ? (
+                      <Text style={styles.myOk}>● {RUN_MY_LABEL[r.my_status]}</Text>
+                    ) : null}
+
+                    {r.my_status && r.my_status !== 'registered' ? (
+                      <Text style={styles.subText}>
+                        Score : {formatNumber(r.score)}   ·   Kills : {r.kills}   ·   Deaths : {r.deaths}
+                      </Text>
+                    ) : null}
+
+                    {canRegister ? (
+                      <View style={styles.actions}>
+                        <ActionButton
+                          primary
+                          label="S’inscrire au run"
+                          disabled={busyKey === runKey}
+                          onPress={() =>
+                            playerAction(
+                              s.id,
+                              runKey,
+                              { action: 'register_run', run_id: r.id },
+                              'Inscription au run confirmée.'
+                            )
+                          }
+                        />
+                        {busyKey === runKey ? (
+                          <ActivityIndicator color={COLORS.orange} style={styles.actionSpinner} />
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    {r.status === 'open' && !entered && r.my_status === null ? (
+                      <Text style={[styles.subText, styles.hint]}>
+                        Entre dans la partie pour t’inscrire à ce run.
+                      </Text>
+                    ) : null}
+                  </View>
+                )
+              })}
+            </View>
+          )
+        })}
+      </Animated.View>
+    )
+  }
 
   return (
     <View style={styles.root}>
@@ -394,26 +734,79 @@ export default function HomeScreen() {
             <Animated.View entering={FadeInDown.delay(300).duration(600)} style={styles.band}>
               <Text style={styles.sectionLabel}>SESSIONS DE JEU</Text>
 
+              {message ? (
+                <Animated.Text
+                  entering={FadeIn.duration(250)}
+                  style={message.kind === 'ok' ? styles.messageOk : styles.messageError}
+                >
+                  {message.text}
+                </Animated.Text>
+              ) : null}
+
               {sessions.length === 0 ? (
                 <Text style={styles.emptyText}>Aucune session pour le moment.</Text>
               ) : (
-                sessions.map((s) => (
-                  <View key={s.id} style={styles.item}>
-                    <Text style={styles.itemMeta}>
-                      <Text style={{ color: STATUS_COLOR[s.status] }}>{STATUS_LABEL[s.status]}</Text>
-                      {s.admitted ? <Text style={{ color: COLORS.gold }}>{'   ·   ADMIS'}</Text> : null}
-                    </Text>
-                    <Text style={styles.itemTitle}>{s.name}</Text>
-                    {s.description ? (
-                      <Text style={styles.itemText} numberOfLines={2}>{s.description}</Text>
-                    ) : null}
-                    <Text style={styles.itemEntry}>
-                      {s.entry_points_required > 0
-                        ? `Entrée : ${formatNumber(s.entry_points_required)} points`
-                        : 'Entrée gratuite'}
-                    </Text>
-                  </View>
-                ))
+                sessions.map((s) => {
+                  const joinKey   = `join:${s.id}`
+                  const confirming = confirmKey === joinKey
+                  const isExpanded = expanded === s.id
+                  const canJoin    = !s.admitted && s.status === 'open'
+
+                  return (
+                    <View key={s.id} style={styles.item}>
+                      <Text style={styles.itemMeta}>
+                        <Text style={{ color: STATUS_COLOR[s.status] }}>{STATUS_LABEL[s.status]}</Text>
+                        {s.admitted ? <Text style={{ color: COLORS.gold }}>{'   ·   INSCRIT'}</Text> : null}
+                      </Text>
+                      <Text style={styles.itemTitle}>{s.name}</Text>
+                      {s.description ? (
+                        <Text style={styles.itemText} numberOfLines={isExpanded ? undefined : 2}>
+                          {s.description}
+                        </Text>
+                      ) : null}
+                      <Text style={styles.itemEntry}>
+                        {s.entry_points_required > 0
+                          ? `Entrée : ${formatNumber(s.entry_points_required)} points`
+                          : 'Entrée gratuite'}
+                      </Text>
+
+                      <View style={styles.actions}>
+                        {s.admitted ? (
+                          <ActionButton
+                            label={isExpanded ? 'Masquer les parties' : 'Voir les parties'}
+                            onPress={() => toggleSession(s.id)}
+                          />
+                        ) : null}
+
+                        {canJoin ? (
+                          <ActionButton
+                            primary={!confirming}
+                            danger={confirming}
+                            disabled={busyKey === joinKey}
+                            label={
+                              confirming
+                                ? `Confirmer ? −${formatNumber(s.entry_points_required)} pts`
+                                : s.entry_points_required > 0
+                                  ? `S’inscrire · ${formatNumber(s.entry_points_required)} pts`
+                                  : 'S’inscrire · gratuit'
+                            }
+                            onPress={() => joinSession(s)}
+                          />
+                        ) : null}
+
+                        {confirming ? (
+                          <ActionButton label="Annuler" onPress={() => setConfirmKey(null)} />
+                        ) : null}
+
+                        {busyKey === joinKey ? (
+                          <ActivityIndicator color={COLORS.orange} style={styles.actionSpinner} />
+                        ) : null}
+                      </View>
+
+                      {isExpanded && s.admitted ? renderDetail(s) : null}
+                    </View>
+                  )
+                })
               )}
             </Animated.View>
 
@@ -477,6 +870,10 @@ const styles = StyleSheet.create({
     fontSize: 15,
     marginTop: 16,
   },
+  inlineState: {
+    paddingVertical: 20,
+    alignItems: 'center',
+  },
   errorText: {
     color: COLORS.error,
     fontSize: 15,
@@ -503,6 +900,20 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     paddingHorizontal: 24,
     paddingTop: 24,
+  },
+  messageOk: {
+    color: COLORS.ok,
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginBottom: 12,
+  },
+  messageError: {
+    color: COLORS.error,
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginBottom: 12,
   },
 
   // En-tête
@@ -655,6 +1066,102 @@ const styles = StyleSheet.create({
     lineHeight: 30,
     fontWeight: '900',
     marginBottom: 4,
+  },
+
+  // Actions
+  actions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    marginTop: 8,
+  },
+  actionButton: {
+    paddingVertical: 9,
+    paddingHorizontal: 16,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    marginRight: 10,
+    marginTop: 8,
+  },
+  actionButtonPrimary: {
+    borderColor: COLORS.orange,
+  },
+  actionButtonDanger: {
+    borderColor: COLORS.error,
+  },
+  actionButtonDisabled: {
+    opacity: 0.5,
+  },
+  actionText: {
+    color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  actionTextPrimary: {
+    color: COLORS.orange,
+  },
+  actionTextDanger: {
+    color: COLORS.error,
+  },
+  actionSpinner: {
+    marginTop: 8,
+  },
+
+  // Parties et runs (hiérarchie par trait fin)
+  detailTop: {
+    marginTop: 16,
+  },
+  subBlock: {
+    marginTop: 18,
+    paddingLeft: 14,
+    borderLeftWidth: 1,
+    borderLeftColor: COLORS.line,
+  },
+  subMeta: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1.5,
+    marginBottom: 4,
+  },
+  subTitle: {
+    color: COLORS.text,
+    fontSize: 17,
+    lineHeight: 24,
+    fontWeight: '800',
+    marginBottom: 2,
+  },
+  subText: {
+    color: COLORS.muted,
+    fontSize: 13,
+    lineHeight: 20,
+  },
+  myOk: {
+    color: COLORS.ok,
+    fontSize: 13,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  myBlocked: {
+    color: COLORS.error,
+    fontSize: 13,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginTop: 4,
+  },
+  noRun: {
+    marginTop: 12,
+  },
+  hint: {
+    marginTop: 6,
+    opacity: 0.8,
+  },
+  runBlock: {
+    marginTop: 14,
+    paddingTop: 14,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: COLORS.line,
   },
 
   // Pied
