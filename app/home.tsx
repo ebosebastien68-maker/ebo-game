@@ -4,6 +4,7 @@
 // expo-linear-gradient, expo-router, react-native-safe-area-context
 // Appelle la route /home du backend :
 //   get_home · get_session · join_session · enter_part · register_run
+//   transfer_points (transfert libre entre points actifs et passifs)
 // =====================================================
 
 import React, { useCallback, useEffect, useState } from 'react'
@@ -313,6 +314,14 @@ export default function HomeScreen() {
   const [confirmKey, setConfirmKey] = useState<string | null>(null)
   const [message, setMessage]       = useState<Message | null>(null)
 
+  // Transfert de points entre les deux soldes
+  const [transferOpen, setTransferOpen]       = useState(false)
+  const [direction, setDirection]             = useState<'passive_to_active' | 'active_to_passive'>('passive_to_active')
+  const [amountText, setAmountText]           = useState('')
+  const [amountFocused, setAmountFocused]     = useState(false)
+  const [transferBusy, setTransferBusy]       = useState(false)
+  const [transferMessage, setTransferMessage] = useState<Message | null>(null)
+
   // Animation de l'avatar
   const pulse = useSharedValue(0)
 
@@ -483,6 +492,59 @@ export default function HomeScreen() {
     await fetchDetail(sessionId)
   }
 
+  // Transfert libre entre points actifs et passifs (1 pour 1, sans frais)
+  const transferPoints = async () => {
+    if (transferBusy || !data) return
+    setTransferMessage(null)
+
+    const from      = direction === 'passive_to_active' ? 'passive' : 'active'
+    const amount    = Number(amountText)
+    const available = from === 'passive' ? data.profile.passive_points : data.profile.active_points
+
+    if (!amountText || !Number.isSafeInteger(amount) || amount <= 0) {
+      setTransferMessage({ kind: 'error', text: 'Saisis un montant valide' })
+      return
+    }
+    if (amount > available) {
+      setTransferMessage({
+        kind: 'error',
+        text: `Solde insuffisant : ${formatNumber(available)} points disponibles`,
+      })
+      return
+    }
+
+    setTransferBusy(true)
+    const r = await authed<{ success: true; active_points: number; passive_points: number }>(
+      '/home',
+      { action: 'transfer_points', from, amount }
+    )
+    setTransferBusy(false)
+    if (!r) return
+
+    if (!r.ok) {
+      setTransferMessage({ kind: 'error', text: r.error })
+      await load(true)
+      return
+    }
+
+    // Soldes mis à jour tout de suite, puis rechargement (historique des mouvements)
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            profile: {
+              ...prev.profile,
+              active_points: r.data.active_points,
+              passive_points: r.data.passive_points,
+            },
+          }
+        : prev
+    )
+    setAmountText('')
+    setTransferMessage({ kind: 'ok', text: `${formatNumber(amount)} points transférés.` })
+    load(true)
+  }
+
   const logout = async () => {
     const s = getSession()
     await clearSession()
@@ -502,6 +564,20 @@ export default function HomeScreen() {
           Number(b.admitted) - Number(a.admitted)
       )
     : []
+
+  // Calculs du transfert
+  const sourceWallet  = direction === 'passive_to_active' ? 'passive' : 'active'
+  const sourceBalance = profile
+    ? sourceWallet === 'passive' ? profile.passive_points : profile.active_points
+    : 0
+  const typedAmount   = Number(amountText || 0)
+  const amountValid   = Number.isSafeInteger(typedAmount) && typedAmount > 0 && typedAmount <= sourceBalance
+  const afterActive   = profile
+    ? profile.active_points + (sourceWallet === 'passive' ? typedAmount : -typedAmount)
+    : 0
+  const afterPassive  = profile
+    ? profile.passive_points + (sourceWallet === 'passive' ? -typedAmount : typedAmount)
+    : 0
 
   // ── Détail d'une session : parties et runs ──────────
   const renderDetail = (s: SessionItem) => {
@@ -727,6 +803,98 @@ export default function HomeScreen() {
 
                 <Text style={styles.sectionLabel}>POINTS PASSIFS</Text>
                 <CountUp value={profile.passive_points} style={styles.pointsSecondary} />
+
+                <View style={styles.pointsDivider} />
+
+                {!transferOpen ? (
+                  <Pressable
+                    onPress={() => {
+                      setTransferOpen(true)
+                      setTransferMessage(null)
+                    }}
+                    style={styles.transferToggle}
+                  >
+                    <Text style={styles.transferToggleText}>⇄   Transférer des points</Text>
+                  </Pressable>
+                ) : (
+                  <Animated.View entering={FadeInDown.duration(250)}>
+                    <Text style={styles.sectionLabel}>TRANSFÉRER</Text>
+
+                    <View style={styles.actions}>
+                      <ActionButton
+                        primary={direction === 'passive_to_active'}
+                        label="Passifs → Actifs"
+                        onPress={() => {
+                          setDirection('passive_to_active')
+                          setTransferMessage(null)
+                        }}
+                      />
+                      <ActionButton
+                        primary={direction === 'active_to_passive'}
+                        label="Actifs → Passifs"
+                        onPress={() => {
+                          setDirection('active_to_passive')
+                          setTransferMessage(null)
+                        }}
+                      />
+                    </View>
+
+                    <View style={[styles.amountLine, amountFocused && styles.amountLineFocused]}>
+                      <TextInput
+                        value={amountText}
+                        onChangeText={(t) => setAmountText(t.replace(/[^0-9]/g, '').slice(0, 12))}
+                        placeholder="Montant à transférer"
+                        placeholderTextColor="rgba(244,239,230,0.3)"
+                        selectionColor={COLORS.orange}
+                        keyboardType="number-pad"
+                        style={styles.amountInput}
+                        onFocus={() => setAmountFocused(true)}
+                        onBlur={() => setAmountFocused(false)}
+                      />
+                    </View>
+
+                    <Pressable
+                      onPress={() => setAmountText(String(sourceBalance))}
+                      disabled={sourceBalance <= 0}
+                      style={styles.maxButton}
+                    >
+                      <Text style={styles.maxText}>
+                        Tout transférer ({formatNumber(sourceBalance)})
+                      </Text>
+                    </Pressable>
+
+                    {amountValid ? (
+                      <Text style={styles.previewText}>
+                        Après : {formatNumber(afterActive)} actifs   ·   {formatNumber(afterPassive)} passifs
+                      </Text>
+                    ) : null}
+
+                    {transferMessage ? (
+                      <Text style={transferMessage.kind === 'ok' ? styles.messageOk : styles.messageError}>
+                        {transferMessage.text}
+                      </Text>
+                    ) : null}
+
+                    <Pressable onPress={transferPoints} disabled={transferBusy}>
+                      <LinearGradient
+                        colors={[COLORS.red, COLORS.orange]}
+                        start={{ x: 0, y: 0 }}
+                        end={{ x: 1, y: 0 }}
+                        style={[styles.transferButton, transferBusy && styles.actionButtonDisabled]}
+                      >
+                        {transferBusy ? (
+                          <ActivityIndicator color="#FFFFFF" />
+                        ) : (
+                          <Text style={styles.transferButtonText}>Transférer</Text>
+                        )}
+                      </LinearGradient>
+                    </Pressable>
+
+                    <Pressable onPress={() => setTransferOpen(false)} style={styles.closeLink}>
+                      <Text style={styles.closeLinkText}>Fermer</Text>
+                    </Pressable>
+                  </Animated.View>
+                )}
               </LinearGradient>
             </Animated.View>
 
@@ -1162,6 +1330,74 @@ const styles = StyleSheet.create({
     paddingTop: 14,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: COLORS.line,
+  },
+
+  // Transfert de points
+  transferToggle: {
+    alignSelf: 'flex-start',
+    paddingVertical: 10,
+    paddingHorizontal: 18,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.orange,
+  },
+  transferToggleText: {
+    color: COLORS.orange,
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  amountLine: {
+    marginTop: 18,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.line,
+  },
+  amountLineFocused: {
+    borderBottomColor: COLORS.orange,
+  },
+  amountInput: {
+    color: COLORS.text,
+    fontSize: 22,
+    fontWeight: '800',
+    paddingVertical: 12,
+    paddingHorizontal: 0,
+  },
+  maxButton: {
+    alignSelf: 'flex-start',
+    paddingVertical: 10,
+  },
+  maxText: {
+    color: COLORS.muted,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  previewText: {
+    color: COLORS.gold,
+    fontSize: 13,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginBottom: 12,
+  },
+  transferButton: {
+    paddingVertical: 14,
+    paddingHorizontal: 28,
+    borderRadius: 999,
+    alignItems: 'center',
+    marginTop: 4,
+  },
+  transferButtonText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  closeLink: {
+    alignSelf: 'center',
+    paddingVertical: 12,
+  },
+  closeLinkText: {
+    color: COLORS.muted,
+    fontSize: 14,
+    fontWeight: '700',
   },
 
   // Pied
