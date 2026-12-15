@@ -320,6 +320,7 @@ export default function RunDetails({ runId, onClose, onChanged }: Props) {
       visible
       animationType="slide"
       presentationStyle="fullScreen"
+      supportedOrientations={['portrait', 'landscape']}
       onRequestClose={() => (inGame ? setInGame(false) : onClose())}
       statusBarTranslucent
     >
