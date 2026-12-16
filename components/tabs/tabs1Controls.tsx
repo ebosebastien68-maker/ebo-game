@@ -17,16 +17,19 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 export type ControlState = {
   dx: number
   dy: number
+  turnAngle: number | null // pivot sur place sans avancer
   ax: number
   ay: number
   fire: boolean
 }
 
 type Props = {
-  width:    number
-  height:   number
-  onChange: (state: ControlState) => void
-  onTouch?: () => void
+  width:      number
+  height:     number
+  playerPos?: { x: number; y: number }
+  camPos?:    { x: number; y: number }
+  onChange:   (state: ControlState) => void
+  onTouch?:   () => void
 }
 
 const COLORS = {
@@ -36,23 +39,24 @@ const COLORS = {
   text:   '#F4EFE6',
 }
 
-const JOY_RADIUS   = 60
-const JOY_DEADZONE = 0.05
-const FIRE_SIZE    = 86
+const JOY_RADIUS       = 64
+const PIVOT_THRESHOLD  = 0.24 // 0 à 24% : pivot sur place sans avancer
+const WALK_THRESHOLD   = 0.65 // 24% à 65% : marche lente (45% vitesse), > 65% : course
+const AIM_DEADZONE     = 0.14
+const AIM_AUTOFIRE     = 0.86 // > 86% sur le joystick de visée : tir automatique
+const FIRE_SIZE        = 82
 
-function StickZone({
+function MoveStickZone({
   left,
   width,
   height,
-  colors,
-  onVector,
+  onMove,
   onTouch,
 }: {
   left: number
   width: number
   height: number
-  colors: [string, string]
-  onVector: (x: number, y: number) => void
+  onMove: (dx: number, dy: number, turnAngle: number | null) => void
   onTouch?: () => void
 }) {
   const baseX   = useSharedValue(0)
@@ -60,11 +64,12 @@ function StickZone({
   const thumbX  = useSharedValue(0)
   const thumbY  = useSharedValue(0)
   const opacity = useSharedValue(0)
+  const mode    = useSharedValue(0) // 0: repos, 1: pivot, 2: marche, 3: course
 
-  const vectorRef = useRef(onVector)
-  const touchRef  = useRef(onTouch)
-  vectorRef.current = onVector
-  touchRef.current  = onTouch
+  const moveRef  = useRef(onMove)
+  const touchRef = useRef(onTouch)
+  moveRef.current  = onMove
+  touchRef.current = onTouch
 
   const gesture = useMemo(
     () =>
@@ -77,69 +82,60 @@ function StickZone({
           baseY.value = e.y
           thumbX.value = 0
           thumbY.value = 0
-          opacity.value = withTiming(1, { duration: 80 })
+          mode.value = 1
+          opacity.value = withTiming(1, { duration: 70 })
           touchRef.current?.()
         })
         .onUpdate((e) => {
-          let dx = e.translationX
-          let dy = e.translationY
-          const dist = Math.hypot(dx, dy)
-          if (dist > JOY_RADIUS) {
-            dx = (dx / dist) * JOY_RADIUS
-            dy = (dy / dist) * JOY_RADIUS
-          }
-          thumbX.value = dx
-          thumbY.value = dy
+          let rawX = e.translationX
+          let rawY = e.translationY
+          const dist = Math.hypot(rawX, rawY)
 
-          let vx = dx / JOY_RADIUS
-          let vy = dy / JOY_RADIUS
-          if (Math.hypot(vx, vy) < JOY_DEADZONE) {
-            vx = 0
-            vy = 0
+          if (dist > JOY_RADIUS) {
+            rawX = (rawX / dist) * JOY_RADIUS
+            rawY = (rawY / dist) * JOY_RADIUS
           }
-          vectorRef.current(vx, vy)
+          thumbX.value = rawX
+          thumbY.value = rawY
+
+          const ratio = Math.min(1, dist / JOY_RADIUS)
+          if (ratio < 0.05) {
+            mode.value = 1
+            moveRef.current(0, 0, null)
+            return
+          }
+
+          const nx = rawX / dist
+          const ny = rawY / dist
+          const angle = Math.atan2(ny, nx)
+
+          if (ratio < PIVOT_THRESHOLD) {
+            // Zone 1 : pivot sur place sans se déplacer
+            mode.value = 1
+            moveRef.current(0, 0, angle)
+          } else if (ratio < WALK_THRESHOLD) {
+            // Zone 2 : marche tactique lente (45% de la vitesse)
+            mode.value = 2
+            const speed = 0.45
+            moveRef.current(nx * speed, ny * speed, null)
+          } else {
+            // Zone 3 : course progressive (75% à 100%)
+            mode.value = 3
+            const t = (ratio - WALK_THRESHOLD) / (1 - WALK_THRESHOLD)
+            const speed = 0.75 + t * 0.25
+            moveRef.current(nx * speed, ny * speed, null)
+          }
         })
         .onFinalize(() => {
-          opacity.value = withTiming(0, { duration: 120 })
+          opacity.value = withTiming(0, { duration: 110 })
           thumbX.value = 0
           thumbY.value = 0
-          vectorRef.current(0, 0)
+          mode.value = 0
+          moveRef.current(0, 0, null)
         }),
-    [left, baseX, baseY, thumbX, thumbY, opacity]
+    [left, baseX, baseY, thumbX, thumbY, opacity, mode]
   )
 
-  return (
-    <>
-      <GestureDetector gesture={gesture}>
-        <View style={{ position: 'absolute', left, top: 0, width, height }} />
-      </GestureDetector>
-      <StickVisual
-        baseX={baseX}
-        baseY={baseY}
-        thumbX={thumbX}
-        thumbY={thumbY}
-        opacity={opacity}
-        colors={colors}
-      />
-    </>
-  )
-}
-
-function StickVisual({
-  baseX,
-  baseY,
-  thumbX,
-  thumbY,
-  opacity,
-  colors,
-}: {
-  baseX: SharedValue<number>
-  baseY: SharedValue<number>
-  thumbX: SharedValue<number>
-  thumbY: SharedValue<number>
-  opacity: SharedValue<number>
-  colors: [string, string]
-}) {
   const baseStyle = useAnimatedStyle(() => ({
     opacity: opacity.value,
     transform: [
@@ -153,18 +149,143 @@ function StickVisual({
   }))
 
   return (
-    <Animated.View pointerEvents="none" style={[styles.joyBase, baseStyle]}>
-      <View style={styles.joyRing} />
-      <View style={styles.joyInnerRing} />
-      <Animated.View style={[styles.joyThumbWrap, thumbStyle]}>
-        <LinearGradient
-          colors={colors}
-          start={{ x: 0, y: 0 }}
-          end={{ x: 1, y: 1 }}
-          style={styles.joyThumb}
-        />
+    <>
+      <GestureDetector gesture={gesture}>
+        <View style={{ position: 'absolute', left, top: 0, width, height }} />
+      </GestureDetector>
+
+      <Animated.View pointerEvents="none" style={[styles.joyBase, baseStyle]}>
+        {/* Anneau extérieur (course) */}
+        <View style={styles.joyRing} />
+        {/* Anneau intermédiaire (marche) */}
+        <View style={styles.joyWalkRing} />
+        {/* Cercle central (pivot sur place) */}
+        <View style={styles.joyPivotRing} />
+
+        <Animated.View style={[styles.joyThumbWrap, thumbStyle]}>
+          <LinearGradient
+            colors={[COLORS.orange, COLORS.gold]}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={styles.joyThumb}
+          />
+        </Animated.View>
       </Animated.View>
-    </Animated.View>
+    </>
+  )
+}
+
+function AimStickZone({
+  left,
+  width,
+  height,
+  onAim,
+  onTouch,
+}: {
+  left: number
+  width: number
+  height: number
+  onAim: (ax: number, ay: number, autoFire: boolean) => void
+  onTouch?: () => void
+}) {
+  const baseX    = useSharedValue(0)
+  const baseY    = useSharedValue(0)
+  const thumbX   = useSharedValue(0)
+  const thumbY   = useSharedValue(0)
+  const opacity  = useSharedValue(0)
+  const firingSV = useSharedValue(0)
+
+  const aimRef   = useRef(onAim)
+  const touchRef = useRef(onTouch)
+  aimRef.current   = onAim
+  touchRef.current = onTouch
+
+  const gesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .runOnJS(true)
+        .minDistance(0)
+        .maxPointers(1)
+        .onBegin((e) => {
+          baseX.value = left + e.x
+          baseY.value = e.y
+          thumbX.value = 0
+          thumbY.value = 0
+          firingSV.value = 0
+          opacity.value = withTiming(1, { duration: 70 })
+          touchRef.current?.()
+        })
+        .onUpdate((e) => {
+          let rawX = e.translationX
+          let rawY = e.translationY
+          const dist = Math.hypot(rawX, rawY)
+          if (dist > JOY_RADIUS) {
+            rawX = (rawX / dist) * JOY_RADIUS
+            rawY = (rawY / dist) * JOY_RADIUS
+          }
+          thumbX.value = rawX
+          thumbY.value = rawY
+
+          const vx = rawX / JOY_RADIUS
+          const vy = rawY / JOY_RADIUS
+          const ratio = Math.hypot(vx, vy)
+
+          if (ratio < AIM_DEADZONE) {
+            firingSV.value = 0
+            aimRef.current(0, 0, false)
+            return
+          }
+
+          const autoFire = ratio >= AIM_AUTOFIRE
+          firingSV.value = autoFire ? 1 : 0
+          aimRef.current(vx, vy, autoFire)
+        })
+        .onFinalize(() => {
+          opacity.value = withTiming(0, { duration: 110 })
+          thumbX.value = 0
+          thumbY.value = 0
+          firingSV.value = 0
+          aimRef.current(0, 0, false)
+        }),
+    [left, baseX, baseY, thumbX, thumbY, opacity, firingSV]
+  )
+
+  const baseStyle = useAnimatedStyle(() => ({
+    opacity: opacity.value,
+    transform: [
+      { translateX: baseX.value - JOY_RADIUS },
+      { translateY: baseY.value - JOY_RADIUS },
+    ],
+  }))
+
+  const ringStyle = useAnimatedStyle(() => ({
+    borderColor: firingSV.value > 0.5 ? 'rgba(229, 56, 59, 0.9)' : 'rgba(255, 255, 255, 0.35)',
+    borderWidth: firingSV.value > 0.5 ? 2.5 : 1.5,
+  }))
+
+  const thumbStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: thumbX.value }, { translateY: thumbY.value }],
+  }))
+
+  return (
+    <>
+      <GestureDetector gesture={gesture}>
+        <View style={{ position: 'absolute', left, top: 0, width, height }} />
+      </GestureDetector>
+
+      <Animated.View pointerEvents="none" style={[styles.joyBase, baseStyle]}>
+        <Animated.View style={[styles.joyRing, ringStyle]} />
+        <View style={styles.joyWalkRing} />
+        <Animated.View style={[styles.joyThumbWrap, thumbStyle]}>
+          <LinearGradient
+            colors={[COLORS.red, COLORS.orange]}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={styles.joyThumb}
+          />
+        </Animated.View>
+      </Animated.View>
+    </>
   )
 }
 
@@ -198,7 +319,7 @@ function FireButton({
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: 1 - pressed.value * 0.12 }],
-    opacity: 0.9 + pressed.value * 0.1,
+    opacity: 0.62 + pressed.value * 0.38,
   }))
 
   return (
@@ -221,8 +342,16 @@ function FireButton({
 export default function Tabs1Controls({ width, height, onChange, onTouch }: Props) {
   const insets = useSafeAreaInsets()
 
-  const stickMove = useRef({ x: 0, y: 0 })
-  const stickAim  = useRef({ x: 0, y: 0 })
+  const stickMove = useRef<{ dx: number; dy: number; turnAngle: number | null }>({
+    dx: 0,
+    dy: 0,
+    turnAngle: null,
+  })
+  const stickAim  = useRef<{ ax: number; ay: number; autoFire: boolean }>({
+    ax: 0,
+    ay: 0,
+    autoFire: false,
+  })
   const keyboard  = useRef({ x: 0, y: 0, fire: false })
   const fireLeft  = useRef(false)
   const fireRight = useRef(false)
@@ -231,40 +360,62 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
   changeRef.current = onChange
 
   const emit = useCallback(() => {
-    const move =
-      stickMove.current.x !== 0 || stickMove.current.y !== 0
-        ? stickMove.current
-        : { x: keyboard.current.x, y: keyboard.current.y }
+    const hasStickMove =
+      stickMove.current.dx !== 0 ||
+      stickMove.current.dy !== 0 ||
+      stickMove.current.turnAngle !== null
+
+    const dx = hasStickMove ? stickMove.current.dx : keyboard.current.x
+    const dy = hasStickMove ? stickMove.current.dy : keyboard.current.y
+    const turnAngle = hasStickMove ? stickMove.current.turnAngle : null
 
     changeRef.current({
-      dx: move.x,
-      dy: move.y,
-      ax: stickAim.current.x,
-      ay: stickAim.current.y,
-      fire: fireLeft.current || fireRight.current || keyboard.current.fire,
+      dx,
+      dy,
+      turnAngle,
+      ax: stickAim.current.ax,
+      ay: stickAim.current.ay,
+      fire:
+        fireLeft.current ||
+        fireRight.current ||
+        stickAim.current.autoFire ||
+        keyboard.current.fire,
     })
   }, [])
 
-  const onMoveVector = useCallback((x: number, y: number) => {
-    stickMove.current = { x, y }
-    emit()
-  }, [emit])
+  const onMoveVector = useCallback(
+    (dx: number, dy: number, turnAngle: number | null) => {
+      stickMove.current = { dx, dy, turnAngle }
+      emit()
+    },
+    [emit]
+  )
 
-  const onAimVector = useCallback((x: number, y: number) => {
-    stickAim.current = { x, y }
-    emit()
-  }, [emit])
+  const onAimVector = useCallback(
+    (ax: number, ay: number, autoFire: boolean) => {
+      stickAim.current = { ax, ay, autoFire }
+      emit()
+    },
+    [emit]
+  )
 
-  const onFireLeft = useCallback((down: boolean) => {
-    fireLeft.current = down
-    emit()
-  }, [emit])
+  const onFireLeft = useCallback(
+    (down: boolean) => {
+      fireLeft.current = down
+      emit()
+    },
+    [emit]
+  )
 
-  const onFireRight = useCallback((down: boolean) => {
-    fireRight.current = down
-    emit()
-  }, [emit])
+  const onFireRight = useCallback(
+    (down: boolean) => {
+      fireRight.current = down
+      emit()
+    },
+    [emit]
+  )
 
+  // Clavier web : ZQSD / WASD / flèches + Shift (marche lente) + Espace (tir)
   useEffect(() => {
     if (Platform.OS !== 'web') return
 
@@ -275,13 +426,15 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
       const right = pressed.has('arrowright') || pressed.has('d')
       const up    = pressed.has('arrowup')    || pressed.has('w') || pressed.has('z')
       const down  = pressed.has('arrowdown')  || pressed.has('s')
+      const slow  = pressed.has('shift')
 
       let x = (right ? 1 : 0) - (left ? 1 : 0)
       let y = (down ? 1 : 0) - (up ? 1 : 0)
       const len = Math.hypot(x, y)
-      if (len > 1) {
-        x /= len
-        y /= len
+      if (len > 0) {
+        const speed = slow ? 0.45 : 1
+        x = (x / len) * speed
+        y = (y / len) * speed
       }
       keyboard.current = { x, y, fire: pressed.has(' ') }
       emit()
@@ -315,25 +468,23 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
 
   if (width === 0 || height === 0) return null
 
-  const margin = 24
+  const margin = 22
   const fireBottom = Math.max(insets.bottom, 12) + margin
 
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
-      <StickZone
+      <MoveStickZone
         left={0}
         width={width / 2}
         height={height}
-        colors={[COLORS.orange, COLORS.gold]}
-        onVector={onMoveVector}
+        onMove={onMoveVector}
         onTouch={onTouch}
       />
-      <StickZone
+      <AimStickZone
         left={width / 2}
         width={width / 2}
         height={height}
-        colors={[COLORS.red, COLORS.orange]}
-        onVector={onAimVector}
+        onAim={onAimVector}
         onTouch={onTouch}
       />
 
@@ -363,27 +514,36 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     borderRadius: JOY_RADIUS,
     borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.4)',
-    backgroundColor: 'rgba(8,8,14,0.35)',
+    borderColor: 'rgba(255,255,255,0.35)',
+    backgroundColor: 'rgba(8,8,14,0.32)',
   },
-  joyInnerRing: {
+  joyWalkRing: {
     position: 'absolute',
-    width: JOY_RADIUS,
-    height: JOY_RADIUS,
-    borderRadius: JOY_RADIUS / 2,
+    width: JOY_RADIUS * 2 * WALK_THRESHOLD,
+    height: JOY_RADIUS * 2 * WALK_THRESHOLD,
+    borderRadius: JOY_RADIUS * WALK_THRESHOLD,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.15)',
+    borderColor: 'rgba(255,255,255,0.16)',
+  },
+  joyPivotRing: {
+    position: 'absolute',
+    width: JOY_RADIUS * 2 * PIVOT_THRESHOLD,
+    height: JOY_RADIUS * 2 * PIVOT_THRESHOLD,
+    borderRadius: JOY_RADIUS * PIVOT_THRESHOLD,
+    borderWidth: 1,
+    borderColor: 'rgba(255,209,102,0.45)',
+    backgroundColor: 'rgba(255,209,102,0.08)',
   },
   joyThumbWrap: {
-    width: 52,
-    height: 52,
+    width: 48,
+    height: 48,
   },
   joyThumb: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.5)',
+    borderColor: 'rgba(255,255,255,0.55)',
   },
 
   fire: {
@@ -404,15 +564,15 @@ const styles = StyleSheet.create({
   },
   fireRing: {
     position: 'absolute',
-    width: FIRE_SIZE - 24,
-    height: FIRE_SIZE - 24,
-    borderRadius: (FIRE_SIZE - 24) / 2,
-    borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.5)',
+    width: FIRE_SIZE - 22,
+    height: FIRE_SIZE - 22,
+    borderRadius: (FIRE_SIZE - 22) / 2,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.45)',
   },
   fireText: {
     color: '#FFFFFF',
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '900',
     letterSpacing: 1.5,
   },
