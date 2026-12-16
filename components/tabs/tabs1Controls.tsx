@@ -1,15 +1,5 @@
 // =====================================================
 // COMMANDES DU TAB 1 — components/tabs/tabs1Controls.tsx
-//
-// Disposition (écran en paysage, comme un jeu de guerre sur Android) :
-//   • moitié gauche : joystick de DÉPLACEMENT, flottant (apparaît sous le doigt)
-//   • moitié droite : joystick de VISÉE, flottant
-//   • deux boutons FEU fixes, un de chaque côté de l'écran
-//   • web : la souris fonctionne comme le doigt ; clavier ZQSD/WASD ou flèches
-//     pour avancer, barre d'espace pour tirer
-//
-// Les gestes passent par react-native-gesture-handler : plusieurs doigts
-// en même temps, position exacte du doigt, souris sur le web.
 // =====================================================
 
 import React, { useCallback, useEffect, useMemo, useRef } from 'react'
@@ -46,11 +36,10 @@ const COLORS = {
   text:   '#F4EFE6',
 }
 
-const JOY_RADIUS   = 62
-const JOY_DEADZONE = 0.08
-const FIRE_SIZE    = 88
+const JOY_RADIUS   = 60
+const JOY_DEADZONE = 0.05
+const FIRE_SIZE    = 86
 
-// ── Joystick flottant : zone tactile + visuel ─────────
 function StickZone({
   left,
   width,
@@ -72,7 +61,6 @@ function StickZone({
   const thumbY  = useSharedValue(0)
   const opacity = useSharedValue(0)
 
-  // Les rappels les plus récents, sans recréer le geste
   const vectorRef = useRef(onVector)
   const touchRef  = useRef(onTouch)
   vectorRef.current = onVector
@@ -85,12 +73,11 @@ function StickZone({
         .minDistance(0)
         .maxPointers(1)
         .onBegin((e) => {
-          // Position du doigt dans la zone → position dans l'écran
           baseX.value = left + e.x
           baseY.value = e.y
           thumbX.value = 0
           thumbY.value = 0
-          opacity.value = withTiming(1, { duration: 120 })
+          opacity.value = withTiming(1, { duration: 80 })
           touchRef.current?.()
         })
         .onUpdate((e) => {
@@ -113,9 +100,9 @@ function StickZone({
           vectorRef.current(vx, vy)
         })
         .onFinalize(() => {
-          opacity.value = withTiming(0, { duration: 150 })
-          thumbX.value = withTiming(0, { duration: 100 })
-          thumbY.value = withTiming(0, { duration: 100 })
+          opacity.value = withTiming(0, { duration: 120 })
+          thumbX.value = 0
+          thumbY.value = 0
           vectorRef.current(0, 0)
         }),
     [left, baseX, baseY, thumbX, thumbY, opacity]
@@ -168,6 +155,7 @@ function StickVisual({
   return (
     <Animated.View pointerEvents="none" style={[styles.joyBase, baseStyle]}>
       <View style={styles.joyRing} />
+      <View style={styles.joyInnerRing} />
       <Animated.View style={[styles.joyThumbWrap, thumbStyle]}>
         <LinearGradient
           colors={colors}
@@ -180,7 +168,6 @@ function StickVisual({
   )
 }
 
-// ── Bouton FEU (maintenir pour tirer) ─────────────────
 function FireButton({
   style,
   onPress,
@@ -199,19 +186,19 @@ function FireButton({
         .minDistance(0)
         .maxPointers(1)
         .onBegin(() => {
-          pressed.value = withTiming(1, { duration: 60 })
+          pressed.value = withTiming(1, { duration: 40 })
           pressRef.current(true)
         })
         .onFinalize(() => {
-          pressed.value = withTiming(0, { duration: 120 })
+          pressed.value = withTiming(0, { duration: 90 })
           pressRef.current(false)
         }),
     [pressed]
   )
 
   const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: 1 - pressed.value * 0.1 }],
-    opacity: 0.85 + pressed.value * 0.15,
+    transform: [{ scale: 1 - pressed.value * 0.12 }],
+    opacity: 0.9 + pressed.value * 0.1,
   }))
 
   return (
@@ -231,11 +218,9 @@ function FireButton({
   )
 }
 
-// ── Commandes ─────────────────────────────────────────
 export default function Tabs1Controls({ width, height, onChange, onTouch }: Props) {
   const insets = useSafeAreaInsets()
 
-  // État courant de chaque source de commande
   const stickMove = useRef({ x: 0, y: 0 })
   const stickAim  = useRef({ x: 0, y: 0 })
   const keyboard  = useRef({ x: 0, y: 0, fire: false })
@@ -245,7 +230,6 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
   const changeRef = useRef(onChange)
   changeRef.current = onChange
 
-  // Fusionne toutes les sources et prévient le jeu
   const emit = useCallback(() => {
     const move =
       stickMove.current.x !== 0 || stickMove.current.y !== 0
@@ -281,7 +265,6 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
     emit()
   }, [emit])
 
-  // ── Clavier (web) : ZQSD / WASD / flèches + espace ──
   useEffect(() => {
     if (Platform.OS !== 'web') return
 
@@ -330,7 +313,6 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
     }
   }, [emit])
 
-  // Rien tant que la taille de l'écran n'est pas connue
   if (width === 0 || height === 0) return null
 
   const margin = 24
@@ -338,7 +320,6 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
 
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
-      {/* Zones des joysticks : moitié gauche = déplacement, moitié droite = visée */}
       <StickZone
         left={0}
         width={width / 2}
@@ -356,7 +337,6 @@ export default function Tabs1Controls({ width, height, onChange, onTouch }: Prop
         onTouch={onTouch}
       />
 
-      {/* Boutons FEU : un de chaque côté, au-dessus des zones */}
       <FireButton
         style={{ left: Math.max(insets.left, 12) + margin, top: height / 2 - FIRE_SIZE / 2 }}
         onPress={onFireLeft}
@@ -382,18 +362,28 @@ const styles = StyleSheet.create({
   joyRing: {
     ...StyleSheet.absoluteFillObject,
     borderRadius: JOY_RADIUS,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.4)',
+    backgroundColor: 'rgba(8,8,14,0.35)',
+  },
+  joyInnerRing: {
+    position: 'absolute',
+    width: JOY_RADIUS,
+    height: JOY_RADIUS,
+    borderRadius: JOY_RADIUS / 2,
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.35)',
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    borderColor: 'rgba(255,255,255,0.15)',
   },
   joyThumbWrap: {
-    width: 56,
-    height: 56,
+    width: 52,
+    height: 52,
   },
   joyThumb: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    borderWidth: 2,
+    borderColor: 'rgba(255,255,255,0.5)',
   },
 
   fire: {
@@ -403,7 +393,8 @@ const styles = StyleSheet.create({
     borderRadius: FIRE_SIZE / 2,
     overflow: 'hidden',
     borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.35)',
+    borderColor: 'rgba(255,255,255,0.45)',
+    elevation: 6,
   },
   fireFill: {
     width: '100%',
@@ -413,11 +404,11 @@ const styles = StyleSheet.create({
   },
   fireRing: {
     position: 'absolute',
-    width: FIRE_SIZE - 26,
-    height: FIRE_SIZE - 26,
-    borderRadius: (FIRE_SIZE - 26) / 2,
+    width: FIRE_SIZE - 24,
+    height: FIRE_SIZE - 24,
+    borderRadius: (FIRE_SIZE - 24) / 2,
     borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.45)',
+    borderColor: 'rgba(255,255,255,0.5)',
   },
   fireText: {
     color: '#FFFFFF',
