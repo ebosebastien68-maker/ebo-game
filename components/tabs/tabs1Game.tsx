@@ -8,6 +8,7 @@ import {
   LayoutChangeEvent,
   Platform,
   Pressable,
+  StatusBar,
   StyleSheet,
   Text,
   View,
@@ -53,7 +54,7 @@ const COLORS = {
   bg:     '#08080E',
   text:   '#F4EFE6',
   muted:  '#9A94A8',
-  line:   'rgba(255,255,255,0.12)',
+  line:   'rgba(255,255,255,0.14)',
   red:    '#E5383B',
   orange: '#FF8A00',
   gold:   '#FFD166',
@@ -63,11 +64,12 @@ const COLORS = {
 
 const WS_URL = `${API_BASE_URL.replace(/^http/, 'ws')}/ws`
 
-const SMOOTH_MS         = 65      // lissage des autres joueurs
-const INPUT_INTERVAL_MS = 33      // ~30 envois/s vers le serveur
+const SMOOTH_MS         = 65
+const INPUT_INTERVAL_MS = 33
 const HINT_MS           = 6500
 const SLOT_COUNT        = 20
-const MINIMAP_WIDTH     = 124
+const MINIMAP_WIDTH     = 118
+const CAMERA_Y_ANCHOR   = 0.74 // place le soldat dans le bas de l'écran (74% de la hauteur)
 
 type PhysicsConfig = {
   speed:          number
@@ -112,11 +114,12 @@ type NetPlayer = { id: number; name: string; x: number; y: number; a: number; s:
 type ShotEffectData = {
   id: number
   x1: number; y1: number; x2: number; y2: number
+  angle: number
   mine: boolean
   victims: { x: number; y: number }[]
 }
 
-// ── Physique locale (identique au serveur pour prédiction 0 latence) ──
+// ── Physique locale (identique au serveur) ────────────
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v))
 }
@@ -268,24 +271,24 @@ function hexA(hex: string, alpha: number): string {
 
 // ── Palettes ──────────────────────────────────────────
 const WALL_STYLE: Record<WallKind, { fill: string; edge: string }> = {
-  border:   { fill: '#1A1D24', edge: '#3B414D' },
-  concrete: { fill: '#585D66', edge: '#9298A3' },
-  brick:    { fill: '#7C4838', edge: '#B37560' },
+  border:   { fill: '#181B22', edge: '#3A404D' },
+  concrete: { fill: '#555A64', edge: '#949BA8' },
+  brick:    { fill: '#7B4636', edge: '#B67660' },
 }
 
 const FLOOR_COLOR: Record<Exclude<FloorKind, 'field'>, string> = {
-  concrete: '#31353C',
-  wood:     '#46372A',
+  concrete: '#2E323A',
+  wood:     '#473729',
 }
 
 const UNIFORM = {
   me: {
-    cloth: '#4E6133', clothDark: '#364523', clothLight: '#677E46',
-    vest: '#2A361E', helmet: '#5B7039', helmetDark: '#3B4B25', band: '#FFD166',
+    cloth: '#4F6333', clothDark: '#354422', clothLight: '#6A8247',
+    vest: '#28341C', helmet: '#5D733A', helmetDark: '#394924', band: '#FFD166',
   },
   other: {
-    cloth: '#8E7B54', clothDark: '#6B5C3E', clothLight: '#A89468',
-    vest: '#4C422E', helmet: '#806E49', helmetDark: '#594B30', band: '#E5383B',
+    cloth: '#8F7C54', clothDark: '#6A5B3D', clothLight: '#AA966A',
+    vest: '#4B412D', helmet: '#826F4A', helmetDark: '#58492F', band: '#E5383B',
   },
 }
 
@@ -316,13 +319,13 @@ function Part({
   return body
 }
 
-// ── Décor ─────────────────────────────────────────────
+// ── Décor réaliste ────────────────────────────────────
 const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
   const patches = useMemo(() => {
     const rand = seeded(1789)
-    const colors = ['#394829', '#27311C', '#4B5934', '#5A4B33', '#2F3D22']
-    return Array.from({ length: 130 }, (_, i) => {
-      const w = 70 + rand() * 230
+    const colors = ['#3A4A29', '#25301B', '#4D5C35', '#5C4C33', '#2E3C21']
+    return Array.from({ length: 150 }, (_, i) => {
+      const w = 65 + rand() * 230
       const h = 45 + rand() * 150
       return {
         key: i,
@@ -339,17 +342,19 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
 
   return (
     <Group>
+      {/* Sol de base */}
       <Rect x={0} y={0} width={map.width} height={map.height}>
         <SkLinearGradient
           start={vec(0, 0)}
           end={vec(map.width, map.height)}
-          colors={['#35432A', '#293420', '#313C26']}
+          colors={['#35442A', '#28331F', '#303C25']}
         />
       </Rect>
       {patches.map((p) => (
         <Oval key={`p${p.key}`} x={p.x} y={p.y} width={p.w} height={p.h} color={p.color} />
       ))}
 
+      {/* Sols intérieurs */}
       {floors.map((z) => (
         <Group key={`f${z.id}`}>
           <Rect
@@ -370,12 +375,12 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
                   strokeWidth={1}
                 />
               ))
-            : [1, 2, 3, 4].map((i) => (
+            : [1, 2, 3, 4, 5].map((i) => (
                 <Line
                   key={`b${i}`}
-                  p1={vec(z.rect.x + (z.rect.w / 5) * i, z.rect.y)}
-                  p2={vec(z.rect.x + (z.rect.w / 5) * i, z.rect.y + z.rect.h)}
-                  color="rgba(0,0,0,0.25)"
+                  p1={vec(z.rect.x + (z.rect.w / 6) * i, z.rect.y)}
+                  p2={vec(z.rect.x + (z.rect.w / 6) * i, z.rect.y + z.rect.h)}
+                  color="rgba(0,0,0,0.28)"
                   style="stroke"
                   strokeWidth={1}
                 />
@@ -383,13 +388,13 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
         </Group>
       ))}
 
-      {/* Cachettes */}
+      {/* Cachettes : zones d'ombre tactiques */}
       {map.hideouts.map((h, i) => (
         <Group key={`h${i}`}>
-          <RoundedRect x={h.x} y={h.y} width={h.w} height={h.h} r={14} color="#050508" />
+          <RoundedRect x={h.x} y={h.y} width={h.w} height={h.h} r={14} color="#040407" />
           <RoundedRect
             x={h.x + 5} y={h.y + 5} width={h.w - 10} height={h.h - 10} r={10}
-            color="rgba(255,209,102,0.14)" style="stroke" strokeWidth={1.5}
+            color="rgba(255,209,102,0.18)" style="stroke" strokeWidth={1.5}
           />
           {[1, 2, 3].map((k) => (
             <Line
@@ -430,19 +435,19 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
         )
       })}
 
-      {/* Ombres */}
+      {/* Ombres portées */}
       {map.walls.map((w, i) => (
-        <Rect key={`sw${i}`} x={w.x + 8} y={w.y + 10} width={w.w} height={w.h} color="rgba(0,0,0,0.42)" />
+        <Rect key={`sw${i}`} x={w.x + 8} y={w.y + 11} width={w.w} height={w.h} color="rgba(0,0,0,0.45)" />
       ))}
       {map.covers.map((c, i) =>
         c.kind === 'barrel' ? (
-          <Circle key={`sc${i}`} cx={c.x + c.w / 2 + 5} cy={c.y + c.h / 2 + 6} r={c.w / 2} color="rgba(0,0,0,0.42)" />
+          <Circle key={`sc${i}`} cx={c.x + c.w / 2 + 5} cy={c.y + c.h / 2 + 7} r={c.w / 2} color="rgba(0,0,0,0.45)" />
         ) : (
-          <RoundedRect key={`sc${i}`} x={c.x + 5} y={c.y + 6} width={c.w} height={c.h} r={4} color="rgba(0,0,0,0.42)" />
+          <RoundedRect key={`sc${i}`} x={c.x + 5} y={c.y + 7} width={c.w} height={c.h} r={4} color="rgba(0,0,0,0.45)" />
         )
       )}
 
-      {/* Murs */}
+      {/* Murs avec relief */}
       {map.walls.map((w, i) => (
         <Group key={`w${i}`}>
           <Rect x={w.x} y={w.y} width={w.w} height={w.h} color={WALL_STYLE[w.kind].fill} />
@@ -450,6 +455,12 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
             x={w.x + 1} y={w.y + 1} width={w.w - 2} height={w.h - 2}
             color={WALL_STYLE[w.kind].edge} style="stroke" strokeWidth={2}
           />
+          {w.kind === 'brick' ? (
+            <Rect
+              x={w.x + 5} y={w.y + 5} width={Math.max(0, w.w - 10)} height={Math.max(0, w.h - 10)}
+              color="rgba(0,0,0,0.18)" style="stroke" strokeWidth={1}
+            />
+          ) : null}
         </Group>
       ))}
 
@@ -467,10 +478,11 @@ function CoverShape({ cover }: { cover: Rect2 & { kind: CoverKind } }) {
   if (cover.kind === 'crate') {
     return (
       <Group>
-        <RoundedRect x={x} y={y} width={w} height={h} r={3} color="#7C5B34" />
-        <RoundedRect x={x + 1} y={y + 1} width={w - 2} height={h - 2} r={3} color="#4C391F" style="stroke" strokeWidth={2} />
-        <Line p1={vec(x + 6, y + h / 2)} p2={vec(x + w - 6, y + h / 2)} color="rgba(0,0,0,0.25)" style="stroke" strokeWidth={2} />
-        <Line p1={vec(x + w / 2, y + 6)} p2={vec(x + w / 2, y + h - 6)} color="rgba(0,0,0,0.25)" style="stroke" strokeWidth={2} />
+        <RoundedRect x={x} y={y} width={w} height={h} r={3} color="#7F5D35" />
+        <RoundedRect x={x + 1} y={y + 1} width={w - 2} height={h - 2} r={3} color="#4A361D" style="stroke" strokeWidth={2} />
+        <Line p1={vec(x + 6, y + 6)} p2={vec(x + w - 6, y + h - 6)} color="rgba(50,35,18,0.45)" style="stroke" strokeWidth={2} />
+        <Line p1={vec(x + 6, y + h / 2)} p2={vec(x + w - 6, y + h / 2)} color="rgba(0,0,0,0.28)" style="stroke" strokeWidth={2} />
+        <Line p1={vec(x + w / 2, y + 6)} p2={vec(x + w / 2, y + h - 6)} color="rgba(0,0,0,0.28)" style="stroke" strokeWidth={2} />
       </Group>
     )
   }
@@ -480,9 +492,10 @@ function CoverShape({ cover }: { cover: Rect2 & { kind: CoverKind } }) {
     const cy = y + h / 2
     return (
       <Group>
-        <Circle cx={cx} cy={cy} r={w / 2} color="#8B3B2A" />
-        <Circle cx={cx} cy={cy} r={w / 2 - 1} color="#5A2418" style="stroke" strokeWidth={2} />
-        <Circle cx={cx} cy={cy} r={w * 0.3} color="rgba(0,0,0,0.3)" style="stroke" strokeWidth={2} />
+        <Circle cx={cx} cy={cy} r={w / 2} color="#913C2B" />
+        <Circle cx={cx} cy={cy} r={w / 2 - 1} color="#582216" style="stroke" strokeWidth={2.5} />
+        <Circle cx={cx} cy={cy} r={w * 0.32} color="rgba(0,0,0,0.35)" style="stroke" strokeWidth={2} />
+        <Circle cx={cx - w * 0.16} cy={cy - w * 0.16} r={w * 0.1} color="rgba(255,255,255,0.2)" />
       </Group>
     )
   }
@@ -491,13 +504,13 @@ function CoverShape({ cover }: { cover: Rect2 & { kind: CoverKind } }) {
     const horizontal = w >= h
     return (
       <Group>
-        <RoundedRect x={x} y={y} width={w} height={h} r={10} color="#9C8B63" />
-        <RoundedRect x={x + 1} y={y + 1} width={w - 2} height={h - 2} r={10} color="#6E6041" style="stroke" strokeWidth={2} />
+        <RoundedRect x={x} y={y} width={w} height={h} r={10} color="#A08E64" />
+        <RoundedRect x={x + 1} y={y + 1} width={w - 2} height={h - 2} r={10} color="#6C5E3F" style="stroke" strokeWidth={2} />
         {[1, 2].map((i) =>
           horizontal ? (
-            <Line key={i} p1={vec(x + (w / 3) * i, y + 2)} p2={vec(x + (w / 3) * i, y + h - 2)} color="rgba(60,50,30,0.55)" style="stroke" strokeWidth={1.5} />
+            <Line key={i} p1={vec(x + (w / 3) * i, y + 2)} p2={vec(x + (w / 3) * i, y + h - 2)} color="rgba(55,45,25,0.6)" style="stroke" strokeWidth={1.5} />
           ) : (
-            <Line key={i} p1={vec(x + 2, y + (h / 3) * i)} p2={vec(x + w - 2, y + (h / 3) * i)} color="rgba(60,50,30,0.55)" style="stroke" strokeWidth={1.5} />
+            <Line key={i} p1={vec(x + 2, y + (h / 3) * i)} p2={vec(x + w - 2, y + (h / 3) * i)} color="rgba(55,45,25,0.6)" style="stroke" strokeWidth={1.5} />
           )
         )}
       </Group>
@@ -506,34 +519,38 @@ function CoverShape({ cover }: { cover: Rect2 & { kind: CoverKind } }) {
 
   return (
     <Group>
-      <RoundedRect x={x} y={y} width={w} height={h} r={2} color="#7B7F87" />
-      <RoundedRect x={x + 1} y={y + 1} width={w - 2} height={h - 2} r={2} color="#A3A8B0" style="stroke" strokeWidth={2} />
+      <RoundedRect x={x} y={y} width={w} height={h} r={2} color="#787D86" />
+      <RoundedRect x={x + 1} y={y + 1} width={w - 2} height={h - 2} r={2} color="#A7ACB5" style="stroke" strokeWidth={2} />
     </Group>
   )
 }
 
-// ── Dessin commun d'un soldat ─────────────────────────
-function SoldierModel({ isMe }: { isMe: boolean }) {
+// ── Modèle du soldat (avec recul d'arme dynamique) ───
+function SoldierModel({ isMe, recoil }: { isMe: boolean; recoil?: SharedValue<number> }) {
   const u = isMe ? UNIFORM.me : UNIFORM.other
+
+  const weaponTransform = useDerivedValue(() => [
+    { translateX: recoil ? -recoil.value : 0 },
+  ])
 
   return (
     <>
-      {/* Anneau d'identification au sol */}
+      {/* Anneau tactique au sol */}
       <Circle
         cx={0}
         cy={0}
         r={24}
-        color={isMe ? 'rgba(255, 209, 102, 0.28)' : 'rgba(229, 56, 59, 0.2)'}
+        color={isMe ? 'rgba(255, 209, 102, 0.32)' : 'rgba(229, 56, 59, 0.22)'}
         style="stroke"
         strokeWidth={1.5}
       />
 
-      {/* Ligne de mire discrète pour le joueur local (alignée sur le canon y = 6.5) */}
+      {/* Ligne de mire devant le canon (alignée à y = 6.5) */}
       {isMe ? (
         <Line
           p1={vec(58, 6.5)}
-          p2={vec(220, 6.5)}
-          color="rgba(255, 209, 102, 0.24)"
+          p2={vec(240, 6.5)}
+          color="rgba(255, 209, 102, 0.26)"
           style="stroke"
           strokeWidth={1.2}
         >
@@ -555,24 +572,26 @@ function SoldierModel({ isMe }: { isMe: boolean }) {
       <Part x={-6} y={-8} w={4} h={6} r={1} color="rgba(0,0,0,0.35)" />
       <Part x={-6} y={0} w={4} h={6} r={1} color="rgba(0,0,0,0.35)" />
 
-      {/* Bras */}
-      <Part x={-3} y={-8} w={36} h={9} r={4.5} color={u.cloth} rotate={16} />
-      <Part x={-1} y={6} w={14} h={9} r={4.5} color={u.cloth} rotate={-15} />
-      <Part x={2} y={-13} w={5} h={9} r={1} color={u.band} rotate={16} />
+      {/* Bras + Fusil (animés par le recul du tir) */}
+      <Group transform={weaponTransform}>
+        <Part x={-3} y={-8} w={36} h={9} r={4.5} color={u.cloth} rotate={16} />
+        <Part x={-1} y={6} w={14} h={9} r={4.5} color={u.cloth} rotate={-15} />
+        <Part x={2} y={-13} w={5} h={9} r={1} color={u.band} rotate={16} />
 
-      {/* Fusil d'assaut (axe central du canon exactement à y = 6.5, bout à x = 56) */}
-      <Part x={-5} y={2} w={14} h={9} r={2} color="#3A2F26" />
-      <Part x={8} y={3} w={24} h={7} r={2} color="#23262B" />
-      <Part x={19} y={2} w={18} h={9} r={2} color="#2E3238" />
-      <Part x={36} y={5} w={18} h={3} color="#14161A" />
-      <Part x={52} y={4.2} w={4} h={4.6} color="#0C0D10" />
-      <Part x={14} y={9} w={6} h={10} r={1.5} color="#1A1C20" rotate={10} />
-      <Part x={17} y={0} w={7} h={3} r={1} color="#101114" />
-      <Part x={12} y={4} w={14} h={1} color="rgba(255,255,255,0.18)" />
+        {/* Fusil d'assaut (axe canon y = 6.5, bout à x = 56) */}
+        <Part x={-5} y={2} w={14} h={9} r={2} color="#3A2F26" />
+        <Part x={8} y={3} w={24} h={7} r={2} color="#23262B" />
+        <Part x={19} y={2} w={18} h={9} r={2} color="#2E3238" />
+        <Part x={36} y={5} w={18} h={3} color="#14161A" />
+        <Part x={52} y={4.2} w={4} h={4.6} color="#0C0D10" />
+        <Part x={14} y={9} w={6} h={10} r={1.5} color="#1A1C20" rotate={10} />
+        <Part x={17} y={0} w={7} h={3} r={1} color="#101114" />
+        <Part x={12} y={4} w={14} h={1} color="rgba(255,255,255,0.2)" />
 
-      {/* Mains */}
-      <Circle cx={13} cy={9} r={4} color="#C79F80" />
-      <Circle cx={31} cy={5} r={4} color="#C79F80" />
+        {/* Mains */}
+        <Circle cx={13} cy={9} r={4} color="#C79F80" />
+        <Circle cx={31} cy={5} r={4} color="#C79F80" />
+      </Group>
 
       {/* Casque */}
       <Circle cx={0} cy={0} r={12}>
@@ -581,16 +600,17 @@ function SoldierModel({ isMe }: { isMe: boolean }) {
       <Circle cx={0} cy={0} r={11.25} color="rgba(0,0,0,0.4)" style="stroke" strokeWidth={1.5} />
       <Part x={-10} y={-2} w={20} h={3} color="rgba(0,0,0,0.3)" />
       <Part x={4} y={-4} w={5} h={7} r={1.5} color="#15171A" />
-      <Circle cx={-3} cy={-5} r={4} color="rgba(255,255,255,0.16)" />
+      <Circle cx={-3} cy={-5} r={4} color="rgba(255,255,255,0.18)" />
     </>
   )
 }
 
-// ── Soldat local (piloté directement en 60 FPS sans latence réseau) ──
+// ── Soldat local ──────────────────────────────────────
 const LocalSoldier = memo(function LocalSoldier({
   localX,
   localY,
   localAngle,
+  recoil,
   moving,
   dead,
   hiddenSelf,
@@ -598,6 +618,7 @@ const LocalSoldier = memo(function LocalSoldier({
   localX: SharedValue<number>
   localY: SharedValue<number>
   localAngle: SharedValue<number>
+  recoil: SharedValue<number>
   moving: boolean
   dead: boolean
   hiddenSelf: boolean
@@ -606,7 +627,7 @@ const LocalSoldier = memo(function LocalSoldier({
   const bob   = useSharedValue(0)
 
   useEffect(() => {
-    alpha.value = withTiming(dead ? 0 : hiddenSelf ? 0.52 : 1, { duration: dead ? 1300 : 120 })
+    alpha.value = withTiming(dead ? 0 : hiddenSelf ? 0.55 : 1, { duration: dead ? 1300 : 120 })
   }, [dead, hiddenSelf, alpha])
 
   useEffect(() => {
@@ -639,19 +660,19 @@ const LocalSoldier = memo(function LocalSoldier({
   return (
     <Group opacity={alpha}>
       <Group transform={shadowTransform}>
-        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.4)">
+        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.42)">
           <BlurMask blur={4} style="normal" />
         </Oval>
       </Group>
 
       <Group transform={bodyTransform}>
-        <SoldierModel isMe />
+        <SoldierModel isMe recoil={recoil} />
       </Group>
     </Group>
   )
 })
 
-// ── Soldat distant (interpolé entre les états serveur) ──
+// ── Soldat distant ────────────────────────────────────
 const RemoteSoldierSlot = memo(function RemoteSoldierSlot({
   player,
 }: {
@@ -729,7 +750,7 @@ const RemoteSoldierSlot = memo(function RemoteSoldierSlot({
   return (
     <Group opacity={alpha}>
       <Group transform={shadowTransform}>
-        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.4)">
+        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.42)">
           <BlurMask blur={4} style="normal" />
         </Oval>
       </Group>
@@ -741,7 +762,7 @@ const RemoteSoldierSlot = memo(function RemoteSoldierSlot({
   )
 })
 
-// ── Étiquette de nom ──────────────────────────────────
+// ── Étiquettes de nom ─────────────────────────────────
 const LocalNameTag = memo(function LocalNameTag({
   name,
   localX,
@@ -814,19 +835,31 @@ const RemoteNameTag = memo(function RemoteNameTag({
   )
 })
 
-// ── Lumière du tir ────────────────────────────────────
+// ── Lumière du tir + douille éjectée + hitmarker ──────
 const ShotEffect = memo(function ShotEffect({ shot }: { shot: ShotEffectData }) {
   const t = useSharedValue(1)
 
   useEffect(() => {
-    t.value = withTiming(0, { duration: 165, easing: Easing.out(Easing.quad) })
+    t.value = withTiming(0, { duration: 185, easing: Easing.out(Easing.quad) })
   }, [t])
 
   const burst = useDerivedValue(() => [{ scale: 1 + (1 - t.value) * 0.85 }])
 
+  // Douille dorée éjectée sur la droite du fusil
+  const casingTransform = useDerivedValue(() => {
+    const progress = 1 - t.value
+    const ejectAngle = shot.angle + Math.PI / 2 + 0.35
+    const dist = progress * 24
+    return [
+      { translateX: shot.x1 - Math.cos(shot.angle) * 24 + Math.cos(ejectAngle) * dist },
+      { translateY: shot.y1 - Math.sin(shot.angle) * 24 + Math.sin(ejectAngle) * dist },
+      { rotate: shot.angle + progress * 6 },
+    ]
+  })
+
   return (
     <Group opacity={t}>
-      {/* Halo externe */}
+      {/* Halo lumineux */}
       <Line
         p1={vec(shot.x1, shot.y1)}
         p2={vec(shot.x2, shot.y2)}
@@ -838,7 +871,7 @@ const ShotEffect = memo(function ShotEffect({ shot }: { shot: ShotEffectData }) 
         <BlurMask blur={7} style="normal" />
       </Line>
 
-      {/* Cœur incandescent */}
+      {/* Cœur du tir */}
       <Line
         p1={vec(shot.x1, shot.y1)}
         p2={vec(shot.x2, shot.y2)}
@@ -857,6 +890,11 @@ const ShotEffect = memo(function ShotEffect({ shot }: { shot: ShotEffectData }) 
         />
       </Circle>
 
+      {/* Douille éjectée */}
+      <Group transform={casingTransform}>
+        <RoundedRect x={-2.5} y={-1} width={5} height={2} r={0.8} color="#FFD166" />
+      </Group>
+
       {/* Étincelle à l'impact */}
       <Group transform={burst} origin={vec(shot.x2, shot.y2)}>
         <Circle cx={shot.x2} cy={shot.y2} r={15}>
@@ -868,7 +906,7 @@ const ShotEffect = memo(function ShotEffect({ shot }: { shot: ShotEffectData }) 
         </Circle>
       </Group>
 
-      {/* Éclat rouge sur les victimes */}
+      {/* Hitmarker + éclat rouge sur les victimes */}
       {shot.victims.map((v, i) => (
         <Group key={i} transform={burst} origin={vec(v.x, v.y)}>
           <Circle cx={v.x} cy={v.y} r={36}>
@@ -878,6 +916,10 @@ const ShotEffect = memo(function ShotEffect({ shot }: { shot: ShotEffectData }) 
               colors={['rgba(229,56,59,0.92)', 'rgba(229,56,59,0)']}
             />
           </Circle>
+          <Line p1={vec(v.x - 10, v.y - 10)} p2={vec(v.x - 4, v.y - 4)} color="#FFFFFF" strokeWidth={2.5} />
+          <Line p1={vec(v.x + 10, v.y - 10)} p2={vec(v.x + 4, v.y - 4)} color="#FFFFFF" strokeWidth={2.5} />
+          <Line p1={vec(v.x - 10, v.y + 10)} p2={vec(v.x - 4, v.y + 4)} color="#FFFFFF" strokeWidth={2.5} />
+          <Line p1={vec(v.x + 10, v.y + 10)} p2={vec(v.x + 4, v.y + 4)} color="#FFFFFF" strokeWidth={2.5} />
         </Group>
       ))}
     </Group>
@@ -989,13 +1031,21 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
   const [localMoving, setLocalMoving] = useState(false)
   const [hiddenSelf, setHiddenSelf]   = useState(false)
   const [miniLocalPos, setMiniLocalPos] = useState({ x: 0, y: 0 })
+  const [fullscreen, setFullscreen]     = useState(false)
 
   const socketRef     = useRef<WebSocket | null>(null)
   const attemptRef    = useRef(0)
   const refreshedRef  = useRef(false)
   const lastSentRef   = useRef(0)
   const sendTimerRef  = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const controlsRef   = useRef<ControlState>({ dx: 0, dy: 0, ax: 0, ay: 0, fire: false })
+  const controlsRef   = useRef<ControlState>({
+    dx: 0,
+    dy: 0,
+    turnAngle: null,
+    ax: 0,
+    ay: 0,
+    fire: false,
+  })
   const playersRef    = useRef<NetPlayer[]>([])
   const meIdRef       = useRef<number | null>(null)
   const effectIdRef   = useRef(0)
@@ -1004,24 +1054,56 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
   const physicsRef    = useRef<PhysicsConfig>(DEFAULT_PHYSICS)
   const viewRef       = useRef({ w: 0, h: 0 })
 
-  // État prédit du joueur local (piloté à 60 FPS)
   const predRef = useRef({
     x: 0,
     y: 0,
-    angle: 0,
-    aiming: false,
+    angle: -Math.PI / 2,
     initialized: false,
     nextLocalShotAt: 0,
   })
 
   const localX     = useSharedValue(0)
   const localY     = useSharedValue(0)
-  const localAngle = useSharedValue(0)
+  const localAngle = useSharedValue(-Math.PI / 2)
+  const recoil     = useSharedValue(0)
   const camX       = useSharedValue(0)
   const camY       = useSharedValue(0)
   const flash      = useSharedValue(0)
 
   viewRef.current = view
+
+  // ── Mode Plein Écran (Web Fullscreen API + masquage UI secondaire) ──
+  const toggleFullscreen = useCallback(async () => {
+    const next = !fullscreen
+    setFullscreen(next)
+
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      try {
+        if (next && !document.fullscreenElement) {
+          await document.documentElement.requestFullscreen?.()
+        } else if (!next && document.fullscreenElement) {
+          await document.exitFullscreen?.()
+        }
+      } catch {
+        // Certains navigateurs mobiles bloquent requestFullscreen sans geste direct ;
+        // l'état React masque quand même le HUD secondaire.
+      }
+    }
+  }, [fullscreen])
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return
+    const onFsChange = () => {
+      if (!document.fullscreenElement) setFullscreen(false)
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange)
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {})
+      }
+    }
+  }, [])
 
   // ── Orientation paysage sur mobile ──────────────────
   useEffect(() => {
@@ -1043,7 +1125,7 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     }
   }, [])
 
-  // ── Effet de tir local instantané (0 latence) ───────
+  // ── Effet de tir local instantané ───────────────────
   const spawnLocalShotEffect = useCallback(() => {
     const currentMap = mapRef.current
     if (!currentMap || !predRef.current.initialized) return
@@ -1061,21 +1143,26 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
       if (t !== null && t < reach) reach = t
     }
 
+    // Recul visuel du fusil
+    recoil.value = 5.5
+    recoil.value = withTiming(0, { duration: 140, easing: Easing.out(Easing.quad) })
+
     const effect: ShotEffectData = {
       id: ++effectIdRef.current,
       x1: origin.x,
       y1: origin.y,
       x2: origin.x + dirX * reach,
       y2: origin.y + dirY * reach,
+      angle,
       mine: true,
       victims: [],
     }
     setEffects((prev) => [...prev.slice(-11), effect])
     setTimeout(() => setEffects((prev) => prev.filter((e) => e.id !== effect.id)), 400)
     haptic('light')
-  }, [haptic])
+  }, [haptic, recoil])
 
-  // ── Boucle de simulation locale 60 FPS (fluidité totale) ──
+  // ── Boucle de simulation locale 60 FPS ──────────────
   useEffect(() => {
     if (status !== 'playing' || !map) return
 
@@ -1109,33 +1196,40 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           pred.y = next.y
         }
 
+        // Rotation : joystick droit > pivot sur place (zone centrale gauche) > direction de marche
         const isAiming = Math.hypot(aim.x, aim.y) >= physics.aimDeadzone
+        let targetAngle = pred.angle
         if (isAiming) {
-          pred.angle = Math.atan2(aim.y, aim.x)
+          targetAngle = Math.atan2(aim.y, aim.x)
+        } else if (ctrl.turnAngle !== null) {
+          targetAngle = ctrl.turnAngle
         } else if (isMoving) {
-          pred.angle = Math.atan2(move.y, move.x)
+          targetAngle = Math.atan2(move.y, move.x)
         }
 
-        // Mise à jour immédiate sur le GPU (Reanimated SharedValues)
+        // Interpolation angulaire douce pour des rotations précises sans à-coups
+        const diff = Math.atan2(Math.sin(targetAngle - pred.angle), Math.cos(targetAngle - pred.angle))
+        const turnFactor = Math.min(1, dt * 22)
+        pred.angle += diff * turnFactor
+
         localX.value = pred.x
         localY.value = pred.y
         localAngle.value = pred.angle
 
+        // Caméra positionnant le joueur dans le bas de l'écran (CAMERA_Y_ANCHOR = 0.74)
         const vw = viewRef.current.w
         const vh = viewRef.current.h
         if (vw > 0 && vh > 0) {
-          camX.value = vw / 2 - pred.x
-          camY.value = vh / 2 - pred.y
+          camX.value = vw * 0.5 - pred.x
+          camY.value = vh * CAMERA_Y_ANCHOR - pred.y
         }
 
-        // Tir prédit instantané à la cadence autorisée
         const epochNow = Date.now()
         if (ctrl.fire && epochNow >= pred.nextLocalShotAt) {
           pred.nextLocalShotAt = epochNow + physics.fireCooldownMs
           spawnLocalShotEffect()
         }
 
-        // Synchronisation légère des états React (mini-carte, cachette, animation de pas)
         if (now - lastUiSync > 90) {
           lastUiSync = now
           setLocalMoving((prev) => (prev !== isMoving ? isMoving : prev))
@@ -1215,6 +1309,10 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
             localY.value = self.y
             localAngle.value = self.a
             setMiniLocalPos({ x: self.x, y: self.y })
+            const inHideout = loadedMap.hideouts.some(
+              (h) => self.x >= h.x && self.x <= h.x + h.w && self.y >= h.y && self.y <= h.y + h.h
+            )
+            setHiddenSelf(inHideout)
           }
 
           setMap(loadedMap)
@@ -1232,8 +1330,6 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           playersRef.current = list
           setPlayers(list)
 
-          // Réconciliation avec l'autorité serveur :
-          // Si le client a dévié des règles serveur, on ramène le soldat vers la position officielle.
           const serverMe = list.find((p) => p.id === meIdRef.current)
           if (serverMe && predRef.current.initialized) {
             const errX = serverMe.x - predRef.current.x
@@ -1241,11 +1337,9 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
             const dist = Math.hypot(errX, errY)
 
             if (dist > 140) {
-              // Gros écart (ex. téléportation / rejet serveur) : recalage immédiat
               predRef.current.x = serverMe.x
               predRef.current.y = serverMe.y
             } else if (dist > 18) {
-              // Léger écart réseau : correction douce sans à-coup visuel
               predRef.current.x += errX * 0.25
               predRef.current.y += errY * 0.25
             }
@@ -1260,15 +1354,15 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
             .filter((p): p is NetPlayer => !!p)
             .map((p) => ({ x: p.x, y: p.y }))
 
-          // Pour nos propres tirs, le trait a déjà été affiché localement à 0 ms ;
-          // on affiche uniquement l'impact rouge si on a touché un adversaire.
           if (!mine || victims.length > 0) {
+            const angle = Math.atan2(msg.y2 - msg.y1, msg.x2 - msg.x1)
             const effect: ShotEffectData = {
               id: ++effectIdRef.current,
               x1: msg.x1,
               y1: msg.y1,
               x2: msg.x2,
               y2: msg.y2,
+              angle,
               mine,
               victims,
             }
@@ -1366,7 +1460,15 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     const r = (n: number) => Math.round(n * 100) / 100
 
     ws.send(
-      JSON.stringify({ type: 'input', dx: r(c.dx), dy: r(c.dy), ax: r(c.ax), ay: r(c.ay), fire: c.fire })
+      JSON.stringify({
+        type: 'input',
+        dx: r(c.dx),
+        dy: r(c.dy),
+        turn: c.turnAngle !== null ? Math.round(c.turnAngle * 1000) / 1000 : undefined,
+        ax: r(c.ax),
+        ay: r(c.ay),
+        fire: c.fire,
+      })
     )
     lastSentRef.current = Date.now()
   }, [])
@@ -1451,9 +1553,12 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
   }
 
   const playing = status === 'playing' && map !== null
+  const topOffset = fullscreen ? 10 : insets.top + 8
 
   return (
     <GestureHandlerRootView style={styles.root}>
+      <StatusBar hidden={fullscreen} />
+
       <View style={styles.root} onLayout={onLayout}>
         {/* ── Champ de bataille (Skia) ──────────────── */}
         {playing && map ? (
@@ -1470,6 +1575,7 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
                   localX={localX}
                   localY={localY}
                   localAngle={localAngle}
+                  recoil={recoil}
                   moving={localMoving}
                   dead={me.d === 1}
                   hiddenSelf={hiddenSelf}
@@ -1484,9 +1590,9 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
             {/* Vignette atmosphérique */}
             <Rect x={0} y={0} width={view.w} height={view.h}>
               <RadialGradient
-                c={vec(view.w / 2, view.h / 2)}
-                r={Math.max(view.w, view.h) * 0.74}
-                colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.58)']}
+                c={vec(view.w / 2, view.h * 0.6)}
+                r={Math.max(view.w, view.h) * 0.78}
+                colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.55)']}
               />
             </Rect>
           </Canvas>
@@ -1541,7 +1647,9 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
             pointerEvents="none"
             style={styles.hintWrap}
           >
-            <Text style={styles.hintText}>Gauche : se déplacer   ·   Droite : viser   ·   FEU : tirer</Text>
+            <Text style={styles.hintText}>
+              Gauche : centre = pivoter · milieu = marcher · bord = courir   ·   Droite : viser & tirer
+            </Text>
           </Animated.View>
         ) : null}
 
@@ -1568,36 +1676,51 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           </View>
         ) : null}
 
-        {/* ── HUD haut ──────────────────────────────── */}
-        <View style={[styles.hud, { top: insets.top + 8 }]} pointerEvents="box-none">
-          <Pressable onPress={onClose} style={styles.hudButton}>
-            <Text style={styles.hudButtonText}>← Quitter</Text>
-          </Pressable>
+        {/* ── HUD haut (épuré en mode Plein Écran) ──── */}
+        <View style={[styles.hud, { top: topOffset }]} pointerEvents="box-none">
+          {!fullscreen ? (
+            <Pressable onPress={onClose} style={styles.hudButton}>
+              <Text style={styles.hudButtonText}>← Quitter</Text>
+            </Pressable>
+          ) : (
+            <View />
+          )}
 
           {playing ? (
-            <>
+            <View style={styles.hudCenter}>
               <View style={styles.hudPill}>
                 <Text style={[styles.hudPoints, pointsTint ? { color: pointsTint } : null]}>
-                  {formatNumber(points)} pts actifs
+                  {formatNumber(points)} pts
                 </Text>
-                {stake > 0 ? (
-                  <Text style={styles.hudStake}>   ·   {formatNumber(stake)} en jeu</Text>
+                {!fullscreen && stake > 0 ? (
+                  <Text style={styles.hudStake}>  ·  {formatNumber(stake)} en jeu</Text>
                 ) : null}
               </View>
 
-              <View style={styles.hudPill}>
-                <Text style={styles.hudStake}>
-                  {players.filter((p) => p.d !== 1).length} joueur
-                  {players.filter((p) => p.d !== 1).length > 1 ? 's' : ''}
-                </Text>
-              </View>
-            </>
+              {!fullscreen ? (
+                <View style={styles.hudPill}>
+                  <Text style={styles.hudStake}>
+                    {players.filter((p) => p.d !== 1).length} j.
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           ) : null}
+
+          {playing ? (
+            <Pressable onPress={toggleFullscreen} style={styles.hudButton}>
+              <Text style={styles.hudButtonText}>
+                {fullscreen ? '⤢ Réduire' : '⛶ Plein écran'}
+              </Text>
+            </Pressable>
+          ) : (
+            <View />
+          )}
         </View>
 
-        {/* ── Mini-carte ────────────────────────────── */}
-        {playing && map ? (
-          <View style={[styles.miniMapWrap, { top: insets.top + 54 }]} pointerEvents="none">
+        {/* ── Mini-carte (masquée en mode Plein Écran) ── */}
+        {playing && map && !fullscreen ? (
+          <View style={[styles.miniMapWrap, { top: topOffset + 46 }]} pointerEvents="none">
             <MiniMap map={map} players={players} meId={meId} localPos={miniLocalPos} />
           </View>
         ) : null}
@@ -1641,18 +1764,18 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 24,
     right: 24,
-    top: '62%',
+    top: '48%',
     alignItems: 'center',
   },
   hintText: {
     color: COLORS.text,
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '700',
     textAlign: 'center',
-    opacity: 0.9,
-    backgroundColor: 'rgba(8,8,14,0.6)',
+    opacity: 0.92,
+    backgroundColor: 'rgba(8,8,14,0.68)',
     paddingHorizontal: 14,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: 999,
     overflow: 'hidden',
   },
@@ -1705,28 +1828,33 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
   },
+  hudCenter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   hudButton: {
-    paddingVertical: 8,
-    paddingHorizontal: 14,
+    paddingVertical: 7,
+    paddingHorizontal: 13,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: COLORS.line,
-    backgroundColor: 'rgba(8,8,14,0.75)',
+    backgroundColor: 'rgba(8,8,14,0.72)',
   },
   hudButtonText: {
     color: COLORS.text,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '700',
   },
   hudPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 8,
-    paddingHorizontal: 14,
+    paddingVertical: 7,
+    paddingHorizontal: 13,
     borderRadius: 999,
     borderWidth: 1,
     borderColor: COLORS.line,
-    backgroundColor: 'rgba(8,8,14,0.75)',
+    backgroundColor: 'rgba(8,8,14,0.72)',
   },
   hudPoints: {
     color: COLORS.gold,
