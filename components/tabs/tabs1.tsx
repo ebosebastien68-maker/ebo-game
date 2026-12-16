@@ -5,11 +5,9 @@
 //   • mobile : chargement direct
 //   • web    : Skia a besoin de CanvasKit (WebAssembly) ; il doit être
 //              chargé avant d'afficher le jeu.
-//              Préparation : npx setup-skia-web  (copie canvaskit.wasm
-//              dans le dossier public de l'application)
 // =====================================================
 
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native'
 import type { TabProps } from './types'
 
@@ -22,19 +20,18 @@ function Loading() {
 }
 
 export default function Tabs1(props: TabProps) {
-  if (Platform.OS === 'web') {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { WithSkiaWeb } = require('@shopify/react-native-skia/lib/module/web')
+  const [ready, setReady] = useState(Platform.OS !== 'web')
 
-    return (
-      <WithSkiaWeb
-        opts={{ locateFile: (file: string) => `/${file}` }}
-        getComponent={() => import('./tabs1Game')}
-        componentProps={props}
-        fallback={<Loading />}
-      />
-    )
-  }
+  useEffect(() => {
+    if (Platform.OS !== 'web') return
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { LoadSkiaWeb } = require('@shopify/react-native-skia/lib/module/web')
+    LoadSkiaWeb({ locateFile: (file: string) => `/${file}` }).then(() => {
+      setReady(true)
+    })
+  }, [])
+
+  if (!ready) return <Loading />
 
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const Game = require('./tabs1Game').default
