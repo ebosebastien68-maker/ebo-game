@@ -1,14 +1,5 @@
 // =====================================================
 // TAB 1 — JEU (rendu Skia) — components/tabs/tabs1Game.tsx
-//
-// Champ de bataille en temps réel : soldats, tir, cachettes, points.
-// Le serveur est l'unique autorité (src/handlers/tabs1.ts) : cet écran
-// n'envoie que des INTENTIONS (déplacement, visée, tir) et dessine ce
-// que le serveur lui communique. La carte est reçue à l'entrée.
-//
-// Rendu : Skia (carte, soldats, lumière du tir, ombres, vignette).
-// Commandes : tabs1Controls.tsx (joysticks flottants + boutons FEU).
-// Ce fichier est chargé par tabs1.tsx (qui prépare Skia sur le web).
 // =====================================================
 
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -25,6 +16,7 @@ import Animated, {
   Easing,
   FadeIn,
   FadeOut,
+  SharedValue,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
@@ -36,6 +28,7 @@ import {
   BlurMask,
   Canvas,
   Circle,
+  DashPathEffect,
   Group,
   Line,
   LinearGradient as SkLinearGradient,
@@ -68,16 +61,35 @@ const COLORS = {
   error:  '#FF6B6B',
 }
 
-// Adresse temps réel du serveur : http(s) → ws(s)
 const WS_URL = `${API_BASE_URL.replace(/^http/, 'ws')}/ws`
 
-const SMOOTH_MS         = 70      // lissage entre deux états reçus du serveur
-const INPUT_INTERVAL_MS = 50      // au plus un envoi toutes les 50 ms
-const HINT_MS           = 7000
-const SLOT_COUNT        = 20     // soldats affichés en même temps
-const MINIMAP_WIDTH     = 120
+const SMOOTH_MS         = 65      // lissage des autres joueurs
+const INPUT_INTERVAL_MS = 33      // ~30 envois/s vers le serveur
+const HINT_MS           = 6500
+const SLOT_COUNT        = 20
+const MINIMAP_WIDTH     = 124
 
-// ── Types (reçus du serveur) ──────────────────────────
+type PhysicsConfig = {
+  speed:          number
+  radius:         number
+  aimDeadzone:    number
+  shotRange:      number
+  fireCooldownMs: number
+  muzzleForward:  number
+  muzzleRight:    number
+}
+
+const DEFAULT_PHYSICS: PhysicsConfig = {
+  speed:          280,
+  radius:         20,
+  aimDeadzone:    0.15,
+  shotRange:      1200,
+  fireCooldownMs: 350,
+  muzzleForward:  56,
+  muzzleRight:    6.5,
+}
+
+// ── Types ─────────────────────────────────────────────
 type Status = 'connecting' | 'playing' | 'error' | 'closed' | 'ended'
 
 type Rect2 = { x: number; y: number; w: number; h: number }
@@ -95,7 +107,6 @@ type GameMap = {
   hideouts: Rect2[]
 }
 
-// a : orientation (radians) · s : vitesse 0 à 1 · d : 1 si mort
 type NetPlayer = { id: number; name: string; x: number; y: number; a: number; s: number; d: number }
 
 type ShotEffectData = {
@@ -105,7 +116,109 @@ type ShotEffectData = {
   victims: { x: number; y: number }[]
 }
 
-// ── Renouvellement du token (le token d'accès expire après ~1 h) ──
+// ── Physique locale (identique au serveur pour prédiction 0 latence) ──
+function clamp(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v))
+}
+
+function limitVector(x: number, y: number): { x: number; y: number } {
+  const len = Math.hypot(x, y)
+  return len > 1 ? { x: x / len, y: y / len } : { x, y }
+}
+
+function collidesObstacles(x: number, y: number, radius: number, obstacles: Rect2[]): boolean {
+  for (const o of obstacles) {
+    const cx = clamp(x, o.x, o.x + o.w)
+    const cy = clamp(y, o.y, o.y + o.h)
+    const dx = x - cx
+    const dy = y - cy
+    if (dx * dx + dy * dy < radius * radius) return true
+  }
+  return false
+}
+
+function resolveLocalCollisions(
+  x: number,
+  y: number,
+  map: GameMap,
+  obstacles: Rect2[],
+  radius: number
+): { x: number; y: number } {
+  for (let pass = 0; pass < 3; pass++) {
+    let moved = false
+    for (const o of obstacles) {
+      const cx = clamp(x, o.x, o.x + o.w)
+      const cy = clamp(y, o.y, o.y + o.h)
+      const dx = x - cx
+      const dy = y - cy
+      const d2 = dx * dx + dy * dy
+      if (d2 >= radius * radius) continue
+
+      if (d2 > 1e-6) {
+        const d = Math.sqrt(d2)
+        const push = radius - d
+        x += (dx / d) * push
+        y += (dy / d) * push
+      } else {
+        const left   = x - o.x
+        const right  = o.x + o.w - x
+        const top    = y - o.y
+        const bottom = o.y + o.h - y
+        const m = Math.min(left, right, top, bottom)
+        if (m === left)       x = o.x - radius
+        else if (m === right) x = o.x + o.w + radius
+        else if (m === top)   y = o.y - radius
+        else                  y = o.y + o.h + radius
+      }
+      moved = true
+    }
+    if (!moved) break
+  }
+
+  return {
+    x: clamp(x, radius, map.width  - radius),
+    y: clamp(y, radius, map.height - radius),
+  }
+}
+
+function rayRect(ox: number, oy: number, dx: number, dy: number, r: Rect2): number | null {
+  let tMin = 0
+  let tMax = Infinity
+  const axes: [number, number, number, number][] = [
+    [ox, dx, r.x, r.x + r.w],
+    [oy, dy, r.y, r.y + r.h],
+  ]
+  for (const [o, d, min, max] of axes) {
+    if (Math.abs(d) < 1e-9) {
+      if (o < min || o > max) return null
+    } else {
+      let t1 = (min - o) / d
+      let t2 = (max - o) / d
+      if (t1 > t2) [t1, t2] = [t2, t1]
+      tMin = Math.max(tMin, t1)
+      tMax = Math.min(tMax, t2)
+      if (tMin > tMax) return null
+    }
+  }
+  return tMin
+}
+
+function computeMuzzleWorld(
+  x: number,
+  y: number,
+  angle: number,
+  obstacles: Rect2[],
+  physics: PhysicsConfig
+): { x: number; y: number } {
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  const mx = x + cos * physics.muzzleForward - sin * physics.muzzleRight
+  const my = y + sin * physics.muzzleForward + cos * physics.muzzleRight
+  if (collidesObstacles(mx, my, 2, obstacles)) return { x, y }
+  return { x: mx, y: my }
+}
+
+// ── Renouvellement du token ───────────────────────────
 async function refreshAccessToken(): Promise<boolean> {
   const s = getSession()
   if (!s) return false
@@ -138,7 +251,6 @@ function formatNumber(n: number): string {
   return out
 }
 
-// Générateur pseudo-aléatoire à graine : le décor est identique à chaque ouverture
 function seeded(seed: number) {
   let a = seed
   return () => {
@@ -149,7 +261,6 @@ function seeded(seed: number) {
   }
 }
 
-// Couleur hexadécimale + transparence → rgba()
 function hexA(hex: string, alpha: number): string {
   const n = parseInt(hex.slice(1), 16)
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`
@@ -157,30 +268,29 @@ function hexA(hex: string, alpha: number): string {
 
 // ── Palettes ──────────────────────────────────────────
 const WALL_STYLE: Record<WallKind, { fill: string; edge: string }> = {
-  border:   { fill: '#1D2026', edge: '#3B404A' },
-  concrete: { fill: '#5B5F67', edge: '#8C919A' },
-  brick:    { fill: '#7A4A3A', edge: '#AC735D' },
+  border:   { fill: '#1A1D24', edge: '#3B414D' },
+  concrete: { fill: '#585D66', edge: '#9298A3' },
+  brick:    { fill: '#7C4838', edge: '#B37560' },
 }
 
 const FLOOR_COLOR: Record<Exclude<FloorKind, 'field'>, string> = {
-  concrete: '#33363C',
-  wood:     '#44362A',
+  concrete: '#31353C',
+  wood:     '#46372A',
 }
 
 const UNIFORM = {
   me: {
-    cloth: '#4C5B32', clothDark: '#37442A', clothLight: '#617446',
-    vest: '#2E3A23', helmet: '#566837', helmetDark: '#3C4B27', band: '#FFD166',
+    cloth: '#4E6133', clothDark: '#364523', clothLight: '#677E46',
+    vest: '#2A361E', helmet: '#5B7039', helmetDark: '#3B4B25', band: '#FFD166',
   },
   other: {
-    cloth: '#8B7A55', clothDark: '#6C5E41', clothLight: '#A39166',
-    vest: '#4F4531', helmet: '#7C6B48', helmetDark: '#5A4C32', band: '#E5383B',
+    cloth: '#8E7B54', clothDark: '#6B5C3E', clothLight: '#A89468',
+    vest: '#4C422E', helmet: '#806E49', helmetDark: '#594B30', band: '#E5383B',
   },
 }
 
 const DEG = Math.PI / 180
 
-// ── Pièce de dessin (rectangle arrondi, avec rotation optionnelle) ──
 function Part({
   x, y, w, h, r = 0, color, rotate, stroke, strokeWidth = 1,
 }: {
@@ -206,7 +316,7 @@ function Part({
   return body
 }
 
-// ── Décor : sol, bâtiments, murs, abris, cachettes (ne change jamais) ──
+// ── Décor ─────────────────────────────────────────────
 const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
   const patches = useMemo(() => {
     const rand = seeded(1789)
@@ -229,19 +339,17 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
 
   return (
     <Group>
-      {/* Sol du champ de bataille */}
       <Rect x={0} y={0} width={map.width} height={map.height}>
         <SkLinearGradient
           start={vec(0, 0)}
           end={vec(map.width, map.height)}
-          colors={['#34412A', '#2B3622', '#303A25']}
+          colors={['#35432A', '#293420', '#313C26']}
         />
       </Rect>
       {patches.map((p) => (
         <Oval key={`p${p.key}`} x={p.x} y={p.y} width={p.w} height={p.h} color={p.color} />
       ))}
 
-      {/* Sols des bâtiments et des maisons */}
       {floors.map((z) => (
         <Group key={`f${z.id}`}>
           <Rect
@@ -275,20 +383,20 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
         </Group>
       ))}
 
-      {/* Cachettes : petites cases noires */}
+      {/* Cachettes */}
       {map.hideouts.map((h, i) => (
         <Group key={`h${i}`}>
-          <RoundedRect x={h.x} y={h.y} width={h.w} height={h.h} r={12} color="#050507" />
+          <RoundedRect x={h.x} y={h.y} width={h.w} height={h.h} r={14} color="#050508" />
           <RoundedRect
-            x={h.x + 6} y={h.y + 6} width={h.w - 12} height={h.h - 12} r={9}
-            color="rgba(255,255,255,0.07)" style="stroke" strokeWidth={1.5}
+            x={h.x + 5} y={h.y + 5} width={h.w - 10} height={h.h - 10} r={10}
+            color="rgba(255,209,102,0.14)" style="stroke" strokeWidth={1.5}
           />
           {[1, 2, 3].map((k) => (
             <Line
               key={k}
-              p1={vec(h.x + 10, h.y + (h.h / 4) * k + 10)}
-              p2={vec(h.x + (h.w / 4) * k + 10, h.y + 10)}
-              color="rgba(255,255,255,0.05)"
+              p1={vec(h.x + 12, h.y + (h.h / 4) * k + 8)}
+              p2={vec(h.x + (h.w / 4) * k + 8, h.y + 12)}
+              color="rgba(255,255,255,0.06)"
               style="stroke"
               strokeWidth={1.5}
             />
@@ -296,7 +404,7 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
         </Group>
       ))}
 
-      {/* Seuils et montants des portes */}
+      {/* Portes */}
       {map.doors.map((d) => {
         const horizontal = d.w > d.h
         return (
@@ -322,15 +430,15 @@ const MapLayer = memo(function MapLayer({ map }: { map: GameMap }) {
         )
       })}
 
-      {/* Ombres des murs et des abris */}
+      {/* Ombres */}
       {map.walls.map((w, i) => (
-        <Rect key={`sw${i}`} x={w.x + 7} y={w.y + 9} width={w.w} height={w.h} color="rgba(0,0,0,0.38)" />
+        <Rect key={`sw${i}`} x={w.x + 8} y={w.y + 10} width={w.w} height={w.h} color="rgba(0,0,0,0.42)" />
       ))}
       {map.covers.map((c, i) =>
         c.kind === 'barrel' ? (
-          <Circle key={`sc${i}`} cx={c.x + c.w / 2 + 5} cy={c.y + c.h / 2 + 6} r={c.w / 2} color="rgba(0,0,0,0.38)" />
+          <Circle key={`sc${i}`} cx={c.x + c.w / 2 + 5} cy={c.y + c.h / 2 + 6} r={c.w / 2} color="rgba(0,0,0,0.42)" />
         ) : (
-          <RoundedRect key={`sc${i}`} x={c.x + 5} y={c.y + 6} width={c.w} height={c.h} r={4} color="rgba(0,0,0,0.38)" />
+          <RoundedRect key={`sc${i}`} x={c.x + 5} y={c.y + 6} width={c.w} height={c.h} r={4} color="rgba(0,0,0,0.42)" />
         )
       )}
 
@@ -396,7 +504,6 @@ function CoverShape({ cover }: { cover: Rect2 & { kind: CoverKind } }) {
     )
   }
 
-  // béton
   return (
     <Group>
       <RoundedRect x={x} y={y} width={w} height={h} r={2} color="#7B7F87" />
@@ -405,18 +512,151 @@ function CoverShape({ cover }: { cover: Rect2 & { kind: CoverKind } }) {
   )
 }
 
-// ── Un soldat (vu de dessus, regarde vers la droite quand l'angle vaut 0) ──
-const SoldierSlot = memo(function SoldierSlot({
-  player,
-  isMe,
-  hiddenSelf,
-}: {
-  player: NetPlayer | null
-  isMe: boolean
-  hiddenSelf: boolean
-}) {
+// ── Dessin commun d'un soldat ─────────────────────────
+function SoldierModel({ isMe }: { isMe: boolean }) {
   const u = isMe ? UNIFORM.me : UNIFORM.other
 
+  return (
+    <>
+      {/* Anneau d'identification au sol */}
+      <Circle
+        cx={0}
+        cy={0}
+        r={24}
+        color={isMe ? 'rgba(255, 209, 102, 0.28)' : 'rgba(229, 56, 59, 0.2)'}
+        style="stroke"
+        strokeWidth={1.5}
+      />
+
+      {/* Ligne de mire discrète pour le joueur local (alignée sur le canon y = 6.5) */}
+      {isMe ? (
+        <Line
+          p1={vec(58, 6.5)}
+          p2={vec(220, 6.5)}
+          color="rgba(255, 209, 102, 0.24)"
+          style="stroke"
+          strokeWidth={1.2}
+        >
+          <DashPathEffect intervals={[6, 6]} />
+        </Line>
+      ) : null}
+
+      {/* Sac à dos */}
+      <Part x={-21} y={-11} w={13} h={22} r={5} color={u.clothDark} stroke={u.vest} />
+
+      {/* Torse */}
+      <Part x={-15} y={-20} w={30} h={40} r={15} color={u.cloth} />
+      <Part x={-11} y={-15} w={11} h={8} r={5} color={hexA(u.clothLight, 0.8)} />
+      <Part x={-1} y={2} w={12} h={9} r={5} color={hexA(u.clothDark, 0.8)} />
+      <Part x={-12} y={6} w={8} h={7} r={4} color={hexA(u.clothLight, 0.6)} />
+
+      {/* Gilet tactique */}
+      <Part x={-9} y={-12} w={18} h={24} r={6} color={u.vest} stroke="rgba(0,0,0,0.35)" />
+      <Part x={-6} y={-8} w={4} h={6} r={1} color="rgba(0,0,0,0.35)" />
+      <Part x={-6} y={0} w={4} h={6} r={1} color="rgba(0,0,0,0.35)" />
+
+      {/* Bras */}
+      <Part x={-3} y={-8} w={36} h={9} r={4.5} color={u.cloth} rotate={16} />
+      <Part x={-1} y={6} w={14} h={9} r={4.5} color={u.cloth} rotate={-15} />
+      <Part x={2} y={-13} w={5} h={9} r={1} color={u.band} rotate={16} />
+
+      {/* Fusil d'assaut (axe central du canon exactement à y = 6.5, bout à x = 56) */}
+      <Part x={-5} y={2} w={14} h={9} r={2} color="#3A2F26" />
+      <Part x={8} y={3} w={24} h={7} r={2} color="#23262B" />
+      <Part x={19} y={2} w={18} h={9} r={2} color="#2E3238" />
+      <Part x={36} y={5} w={18} h={3} color="#14161A" />
+      <Part x={52} y={4.2} w={4} h={4.6} color="#0C0D10" />
+      <Part x={14} y={9} w={6} h={10} r={1.5} color="#1A1C20" rotate={10} />
+      <Part x={17} y={0} w={7} h={3} r={1} color="#101114" />
+      <Part x={12} y={4} w={14} h={1} color="rgba(255,255,255,0.18)" />
+
+      {/* Mains */}
+      <Circle cx={13} cy={9} r={4} color="#C79F80" />
+      <Circle cx={31} cy={5} r={4} color="#C79F80" />
+
+      {/* Casque */}
+      <Circle cx={0} cy={0} r={12}>
+        <SkLinearGradient start={vec(-12, -12)} end={vec(12, 12)} colors={[u.helmet, u.helmetDark]} />
+      </Circle>
+      <Circle cx={0} cy={0} r={11.25} color="rgba(0,0,0,0.4)" style="stroke" strokeWidth={1.5} />
+      <Part x={-10} y={-2} w={20} h={3} color="rgba(0,0,0,0.3)" />
+      <Part x={4} y={-4} w={5} h={7} r={1.5} color="#15171A" />
+      <Circle cx={-3} cy={-5} r={4} color="rgba(255,255,255,0.16)" />
+    </>
+  )
+}
+
+// ── Soldat local (piloté directement en 60 FPS sans latence réseau) ──
+const LocalSoldier = memo(function LocalSoldier({
+  localX,
+  localY,
+  localAngle,
+  moving,
+  dead,
+  hiddenSelf,
+}: {
+  localX: SharedValue<number>
+  localY: SharedValue<number>
+  localAngle: SharedValue<number>
+  moving: boolean
+  dead: boolean
+  hiddenSelf: boolean
+}) {
+  const alpha = useSharedValue(1)
+  const bob   = useSharedValue(0)
+
+  useEffect(() => {
+    alpha.value = withTiming(dead ? 0 : hiddenSelf ? 0.52 : 1, { duration: dead ? 1300 : 120 })
+  }, [dead, hiddenSelf, alpha])
+
+  useEffect(() => {
+    if (moving && !dead) {
+      bob.value = withRepeat(
+        withSequence(
+          withTiming(1,  { duration: 200, easing: Easing.inOut(Easing.quad) }),
+          withTiming(-1, { duration: 200, easing: Easing.inOut(Easing.quad) })
+        ),
+        -1,
+        false
+      )
+    } else {
+      bob.value = withTiming(0, { duration: 140 })
+    }
+  }, [moving, dead, bob])
+
+  const shadowTransform = useDerivedValue(() => [
+    { translateX: localX.value + 5 },
+    { translateY: localY.value + 7 },
+  ])
+
+  const bodyTransform = useDerivedValue(() => [
+    { translateX: localX.value },
+    { translateY: localY.value },
+    { rotate: localAngle.value },
+    { scale: 1 + bob.value * 0.025 },
+  ])
+
+  return (
+    <Group opacity={alpha}>
+      <Group transform={shadowTransform}>
+        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.4)">
+          <BlurMask blur={4} style="normal" />
+        </Oval>
+      </Group>
+
+      <Group transform={bodyTransform}>
+        <SoldierModel isMe />
+      </Group>
+    </Group>
+  )
+})
+
+// ── Soldat distant (interpolé entre les états serveur) ──
+const RemoteSoldierSlot = memo(function RemoteSoldierSlot({
+  player,
+}: {
+  player: NetPlayer | null
+}) {
   const px    = useSharedValue(0)
   const py    = useSharedValue(0)
   const rot   = useSharedValue(0)
@@ -426,11 +666,11 @@ const SoldierSlot = memo(function SoldierSlot({
   const lastId    = useRef<number | null>(null)
   const unwrapped = useRef(0)
 
-  const id   = player?.id ?? null
-  const x    = player?.x ?? 0
-  const y    = player?.y ?? 0
-  const a    = player?.a ?? 0
-  const dead = player?.d === 1
+  const id     = player?.id ?? null
+  const x      = player?.x ?? 0
+  const y      = player?.y ?? 0
+  const a      = player?.a ?? 0
+  const dead   = player?.d === 1
   const moving = (player?.s ?? 0) > 0.1
 
   useEffect(() => {
@@ -440,7 +680,6 @@ const SoldierSlot = memo(function SoldierSlot({
       return
     }
 
-    // Nouveau joueur dans cet emplacement : pas d'animation de déplacement
     if (lastId.current !== id) {
       lastId.current = id
       px.value = x
@@ -451,16 +690,14 @@ const SoldierSlot = memo(function SoldierSlot({
       px.value = withTiming(x, { duration: SMOOTH_MS, easing: Easing.linear })
       py.value = withTiming(y, { duration: SMOOTH_MS, easing: Easing.linear })
 
-      // Rotation par le plus court chemin (pas de tour complet au passage de ±π)
       let delta = a - unwrapped.current
       delta = Math.atan2(Math.sin(delta), Math.cos(delta))
       unwrapped.current += delta
-      rot.value = withTiming(unwrapped.current, { duration: SMOOTH_MS + 40, easing: Easing.linear })
+      rot.value = withTiming(unwrapped.current, { duration: SMOOTH_MS + 35, easing: Easing.linear })
     }
 
-    // Mort : fondu lent · caché (moi seul me vois) : à moitié transparent
-    alpha.value = withTiming(dead ? 0 : hiddenSelf ? 0.5 : 1, { duration: dead ? 1300 : 120 })
-  }, [id, x, y, a, dead, hiddenSelf, px, py, rot, alpha])
+    alpha.value = withTiming(dead ? 0 : 1, { duration: dead ? 1300 : 120 })
+  }, [id, x, y, a, dead, px, py, rot, alpha])
 
   useEffect(() => {
     if (moving && !dead) {
@@ -491,71 +728,53 @@ const SoldierSlot = memo(function SoldierSlot({
 
   return (
     <Group opacity={alpha}>
-      {/* Ombre au sol */}
       <Group transform={shadowTransform}>
-        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.38)">
+        <Oval x={-22} y={-18} width={46} height={40} color="rgba(0,0,0,0.4)">
           <BlurMask blur={4} style="normal" />
         </Oval>
       </Group>
 
       <Group transform={bodyTransform}>
-        {/* Sac à dos */}
-        <Part x={-21} y={-11} w={13} h={22} r={5} color={u.clothDark} stroke={u.vest} />
-
-        {/* Torse en uniforme camouflé */}
-        <Part x={-15} y={-20} w={30} h={40} r={15} color={u.cloth} />
-        <Part x={-11} y={-15} w={11} h={8} r={5} color={hexA(u.clothLight, 0.8)} />
-        <Part x={-1} y={2} w={12} h={9} r={5} color={hexA(u.clothDark, 0.8)} />
-        <Part x={-12} y={6} w={8} h={7} r={4} color={hexA(u.clothLight, 0.6)} />
-
-        {/* Gilet tactique */}
-        <Part x={-9} y={-12} w={18} h={24} r={6} color={u.vest} stroke="rgba(0,0,0,0.35)" />
-        <Part x={-6} y={-8} w={4} h={6} r={1} color="rgba(0,0,0,0.35)" />
-        <Part x={-6} y={0} w={4} h={6} r={1} color="rgba(0,0,0,0.35)" />
-
-        {/* Bras gauche : tend la main vers le garde-main de l'arme */}
-        <Part x={-3} y={-8} w={36} h={9} r={4.5} color={u.cloth} rotate={16} />
-        {/* Bras droit : main sur la poignée */}
-        <Part x={-1} y={6} w={14} h={9} r={4.5} color={u.cloth} rotate={-15} />
-        {/* Brassard d'identification */}
-        <Part x={2} y={-13} w={5} h={9} r={1} color={u.band} rotate={16} />
-
-        {/* Fusil d'assaut */}
-        <Part x={-5} y={2} w={14} h={9} r={2} color="#3A2F26" />
-        <Part x={8} y={3} w={24} h={7} r={2} color="#23262B" />
-        <Part x={19} y={2} w={18} h={9} r={2} color="#2E3238" />
-        <Part x={36} y={5} w={20} h={3} color="#14161A" />
-        <Part x={54} y={4} w={4} h={5} color="#0C0D10" />
-        <Part x={14} y={9} w={6} h={10} r={1.5} color="#1A1C20" rotate={10} />
-        <Part x={17} y={0} w={7} h={3} r={1} color="#101114" />
-        <Part x={12} y={4} w={14} h={1} color="rgba(255,255,255,0.15)" />
-
-        {/* Mains */}
-        <Circle cx={13} cy={9} r={4} color="#C79F80" />
-        <Circle cx={31} cy={5} r={4} color="#C79F80" />
-
-        {/* Casque */}
-        <Circle cx={0} cy={0} r={12}>
-          <SkLinearGradient start={vec(-12, -12)} end={vec(12, 12)} colors={[u.helmet, u.helmetDark]} />
-        </Circle>
-        <Circle cx={0} cy={0} r={11.25} color="rgba(0,0,0,0.4)" style="stroke" strokeWidth={1.5} />
-        <Part x={-10} y={-2} w={20} h={3} color="rgba(0,0,0,0.3)" />
-        <Part x={4} y={-4} w={5} h={7} r={1.5} color="#15171A" />
-        <Circle cx={-3} cy={-5} r={4} color="rgba(255,255,255,0.16)" />
+        <SoldierModel isMe={false} />
       </Group>
     </Group>
   )
 })
 
-// Nom du joueur (texte natif, posé au-dessus du soldat)
-const NameTag = memo(function NameTag({
-  player,
-  isMe,
+// ── Étiquette de nom ──────────────────────────────────
+const LocalNameTag = memo(function LocalNameTag({
+  name,
+  localX,
+  localY,
+  dead,
   hiddenSelf,
 }: {
-  player: NetPlayer | null
-  isMe: boolean
+  name: string
+  localX: SharedValue<number>
+  localY: SharedValue<number>
+  dead: boolean
   hiddenSelf: boolean
+}) {
+  const style = useAnimatedStyle(() => ({
+    transform: [{ translateX: localX.value - 65 }, { translateY: localY.value - 50 }],
+  }))
+
+  if (dead) return null
+
+  return (
+    <Animated.View pointerEvents="none" style={[styles.tag, style]}>
+      <Text style={[styles.tagText, styles.tagTextMe]} numberOfLines={1}>
+        {name}
+        {hiddenSelf ? ' · caché' : ''}
+      </Text>
+    </Animated.View>
+  )
+})
+
+const RemoteNameTag = memo(function RemoteNameTag({
+  player,
+}: {
+  player: NetPlayer | null
 }) {
   const px = useSharedValue(0)
   const py = useSharedValue(0)
@@ -581,71 +800,83 @@ const NameTag = memo(function NameTag({
   }, [id, x, y, px, py])
 
   const style = useAnimatedStyle(() => ({
-    transform: [{ translateX: px.value - 60 }, { translateY: py.value - 48 }],
+    transform: [{ translateX: px.value - 65 }, { translateY: py.value - 50 }],
   }))
 
   if (!player || player.d === 1) return null
 
   return (
     <Animated.View pointerEvents="none" style={[styles.tag, style]}>
-      <Text style={[styles.tagText, isMe && styles.tagTextMe]} numberOfLines={1}>
+      <Text style={styles.tagText} numberOfLines={1}>
         {player.name}
-        {hiddenSelf ? '  ·  caché' : ''}
       </Text>
     </Animated.View>
   )
 })
 
-// ── Lumière du tir : trait lumineux, flash au canon, étincelle d'impact ──
+// ── Lumière du tir ────────────────────────────────────
 const ShotEffect = memo(function ShotEffect({ shot }: { shot: ShotEffectData }) {
   const t = useSharedValue(1)
 
   useEffect(() => {
-    t.value = withTiming(0, { duration: 170, easing: Easing.out(Easing.quad) })
+    t.value = withTiming(0, { duration: 165, easing: Easing.out(Easing.quad) })
   }, [t])
 
-  const burst = useDerivedValue(() => [{ scale: 1 + (1 - t.value) * 0.9 }])
+  const burst = useDerivedValue(() => [{ scale: 1 + (1 - t.value) * 0.85 }])
 
   return (
     <Group opacity={t}>
-      {/* Lueur du trait */}
+      {/* Halo externe */}
       <Line
         p1={vec(shot.x1, shot.y1)}
         p2={vec(shot.x2, shot.y2)}
-        color="rgba(255,196,90,0.85)"
+        color={shot.mine ? 'rgba(255, 200, 90, 0.85)' : 'rgba(255, 130, 60, 0.8)'}
         style="stroke"
-        strokeWidth={6}
+        strokeWidth={7}
         strokeCap="round"
       >
         <BlurMask blur={7} style="normal" />
       </Line>
-      {/* Cœur du trait */}
+
+      {/* Cœur incandescent */}
       <Line
         p1={vec(shot.x1, shot.y1)}
         p2={vec(shot.x2, shot.y2)}
-        color="#FFF6DC"
+        color="#FFF9E6"
         style="stroke"
-        strokeWidth={1.8}
+        strokeWidth={2.2}
         strokeCap="round"
       />
 
       {/* Flash au bout du canon */}
-      <Circle cx={shot.x1} cy={shot.y1} r={20}>
-        <RadialGradient c={vec(shot.x1, shot.y1)} r={20} colors={['rgba(255,246,210,0.95)', 'rgba(255,150,40,0)']} />
+      <Circle cx={shot.x1} cy={shot.y1} r={22}>
+        <RadialGradient
+          c={vec(shot.x1, shot.y1)}
+          r={22}
+          colors={['rgba(255,250,220,1)', 'rgba(255,160,40,0.45)', 'rgba(255,120,20,0)']}
+        />
       </Circle>
 
       {/* Étincelle à l'impact */}
       <Group transform={burst} origin={vec(shot.x2, shot.y2)}>
-        <Circle cx={shot.x2} cy={shot.y2} r={14}>
-          <RadialGradient c={vec(shot.x2, shot.y2)} r={14} colors={['rgba(255,236,170,0.95)', 'rgba(255,120,30,0)']} />
+        <Circle cx={shot.x2} cy={shot.y2} r={15}>
+          <RadialGradient
+            c={vec(shot.x2, shot.y2)}
+            r={15}
+            colors={['rgba(255,240,180,0.95)', 'rgba(255,120,30,0)']}
+          />
         </Circle>
       </Group>
 
-      {/* Éclat rouge sur chaque joueur touché */}
+      {/* Éclat rouge sur les victimes */}
       {shot.victims.map((v, i) => (
         <Group key={i} transform={burst} origin={vec(v.x, v.y)}>
-          <Circle cx={v.x} cy={v.y} r={34}>
-            <RadialGradient c={vec(v.x, v.y)} r={34} colors={['rgba(229,56,59,0.9)', 'rgba(229,56,59,0)']} />
+          <Circle cx={v.x} cy={v.y} r={36}>
+            <RadialGradient
+              c={vec(v.x, v.y)}
+              r={36}
+              colors={['rgba(229,56,59,0.92)', 'rgba(229,56,59,0)']}
+            />
           </Circle>
         </Group>
       ))}
@@ -658,10 +889,12 @@ const MiniMap = memo(function MiniMap({
   map,
   players,
   meId,
+  localPos,
 }: {
   map: GameMap
   players: NetPlayer[]
   meId: number | null
+  localPos: { x: number; y: number }
 }) {
   const scale = MINIMAP_WIDTH / map.width
   const height = map.height * scale
@@ -706,7 +939,7 @@ const MiniMap = memo(function MiniMap({
         />
       ))}
       {players
-        .filter((p) => p.d !== 1)
+        .filter((p) => p.d !== 1 && p.id !== meId)
         .map((p) => (
           <View
             key={`m${p.id}`}
@@ -717,51 +950,84 @@ const MiniMap = memo(function MiniMap({
               width: 6,
               height: 6,
               borderRadius: 3,
-              backgroundColor: p.id === meId ? COLORS.gold : COLORS.red,
+              backgroundColor: COLORS.red,
             }}
           />
         ))}
+      {meId !== null ? (
+        <View
+          style={{
+            position: 'absolute',
+            left: localPos.x * scale - 3.5,
+            top: localPos.y * scale - 3.5,
+            width: 7,
+            height: 7,
+            borderRadius: 3.5,
+            backgroundColor: COLORS.gold,
+          }}
+        />
+      ) : null}
     </View>
   )
 })
 
-// ── Composant ─────────────────────────────────────────
+// ── Composant principal ───────────────────────────────
 export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabProps) {
   const insets = useSafeAreaInsets()
 
-  const [status, setStatus]       = useState<Status>('connecting')
-  const [message, setMessage]     = useState<string | null>(null)
-  const [map, setMap]             = useState<GameMap | null>(null)
-  const [players, setPlayers]     = useState<NetPlayer[]>([])
-  const [meId, setMeId]           = useState<number | null>(null)
-  const [stake, setStake]         = useState(stakePoints)
-  const [points, setPoints]       = useState(0)
+  const [status, setStatus]         = useState<Status>('connecting')
+  const [message, setMessage]       = useState<string | null>(null)
+  const [map, setMap]               = useState<GameMap | null>(null)
+  const [players, setPlayers]       = useState<NetPlayer[]>([])
+  const [meId, setMeId]             = useState<number | null>(null)
+  const [stake, setStake]           = useState(stakePoints)
+  const [points, setPoints]         = useState(0)
   const [pointsTint, setPointsTint] = useState<string | null>(null)
-  const [view, setView]           = useState({ w: 0, h: 0 })
-  const [showHint, setShowHint]   = useState(false)
-  const [effects, setEffects]     = useState<ShotEffectData[]>([])
+  const [view, setView]             = useState({ w: 0, h: 0 })
+  const [showHint, setShowHint]     = useState(false)
+  const [effects, setEffects]       = useState<ShotEffectData[]>([])
+  const [localMoving, setLocalMoving] = useState(false)
+  const [hiddenSelf, setHiddenSelf]   = useState(false)
+  const [miniLocalPos, setMiniLocalPos] = useState({ x: 0, y: 0 })
 
   const socketRef     = useRef<WebSocket | null>(null)
-  const attemptRef    = useRef(0)          // ignore les événements des anciennes connexions
-  const refreshedRef  = useRef(false)      // un seul renouvellement de token par tentative
+  const attemptRef    = useRef(0)
+  const refreshedRef  = useRef(false)
   const lastSentRef   = useRef(0)
   const sendTimerRef  = useRef<ReturnType<typeof setTimeout> | null>(null)
   const controlsRef   = useRef<ControlState>({ dx: 0, dy: 0, ax: 0, ay: 0, fire: false })
   const playersRef    = useRef<NetPlayer[]>([])
   const meIdRef       = useRef<number | null>(null)
   const effectIdRef   = useRef(0)
-  const cameraInitRef = useRef(false)
+  const mapRef        = useRef<GameMap | null>(null)
+  const obstaclesRef  = useRef<Rect2[]>([])
+  const physicsRef    = useRef<PhysicsConfig>(DEFAULT_PHYSICS)
+  const viewRef       = useRef({ w: 0, h: 0 })
 
-  const camX  = useSharedValue(0)
-  const camY  = useSharedValue(0)
-  const flash = useSharedValue(0)           // éclat rouge quand je suis touché
+  // État prédit du joueur local (piloté à 60 FPS)
+  const predRef = useRef({
+    x: 0,
+    y: 0,
+    angle: 0,
+    aiming: false,
+    initialized: false,
+    nextLocalShotAt: 0,
+  })
 
-  // ── Écran en paysage pendant le jeu ─────────────────
+  const localX     = useSharedValue(0)
+  const localY     = useSharedValue(0)
+  const localAngle = useSharedValue(0)
+  const camX       = useSharedValue(0)
+  const camY       = useSharedValue(0)
+  const flash      = useSharedValue(0)
+
+  viewRef.current = view
+
+  // ── Orientation paysage sur mobile ──────────────────
   useEffect(() => {
     if (Platform.OS === 'web') return
     ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => {})
     return () => {
-      // Retour au portrait en quittant le jeu
       ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {})
     }
   }, [])
@@ -777,7 +1043,118 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     }
   }, [])
 
-  // ── Connexion au serveur ────────────────────────────
+  // ── Effet de tir local instantané (0 latence) ───────
+  const spawnLocalShotEffect = useCallback(() => {
+    const currentMap = mapRef.current
+    if (!currentMap || !predRef.current.initialized) return
+
+    const { x, y, angle } = predRef.current
+    const physics = physicsRef.current
+    const obstacles = obstaclesRef.current
+    const dirX = Math.cos(angle)
+    const dirY = Math.sin(angle)
+    const origin = computeMuzzleWorld(x, y, angle, obstacles, physics)
+
+    let reach = physics.shotRange
+    for (const o of obstacles) {
+      const t = rayRect(origin.x, origin.y, dirX, dirY, o)
+      if (t !== null && t < reach) reach = t
+    }
+
+    const effect: ShotEffectData = {
+      id: ++effectIdRef.current,
+      x1: origin.x,
+      y1: origin.y,
+      x2: origin.x + dirX * reach,
+      y2: origin.y + dirY * reach,
+      mine: true,
+      victims: [],
+    }
+    setEffects((prev) => [...prev.slice(-11), effect])
+    setTimeout(() => setEffects((prev) => prev.filter((e) => e.id !== effect.id)), 400)
+    haptic('light')
+  }, [haptic])
+
+  // ── Boucle de simulation locale 60 FPS (fluidité totale) ──
+  useEffect(() => {
+    if (status !== 'playing' || !map) return
+
+    let rafId = 0
+    let lastFrame = performance.now()
+    let lastUiSync = 0
+
+    const step = (now: number) => {
+      const dt = Math.min((now - lastFrame) / 1000, 0.05)
+      lastFrame = now
+
+      const pred = predRef.current
+      const ctrl = controlsRef.current
+      const physics = physicsRef.current
+      const currentMap = mapRef.current
+
+      if (pred.initialized && currentMap) {
+        const move = limitVector(ctrl.dx, ctrl.dy)
+        const aim  = limitVector(ctrl.ax, ctrl.ay)
+        const isMoving = Math.hypot(move.x, move.y) > 0.01
+
+        if (isMoving) {
+          const next = resolveLocalCollisions(
+            pred.x + move.x * physics.speed * dt,
+            pred.y + move.y * physics.speed * dt,
+            currentMap,
+            obstaclesRef.current,
+            physics.radius
+          )
+          pred.x = next.x
+          pred.y = next.y
+        }
+
+        const isAiming = Math.hypot(aim.x, aim.y) >= physics.aimDeadzone
+        if (isAiming) {
+          pred.angle = Math.atan2(aim.y, aim.x)
+        } else if (isMoving) {
+          pred.angle = Math.atan2(move.y, move.x)
+        }
+
+        // Mise à jour immédiate sur le GPU (Reanimated SharedValues)
+        localX.value = pred.x
+        localY.value = pred.y
+        localAngle.value = pred.angle
+
+        const vw = viewRef.current.w
+        const vh = viewRef.current.h
+        if (vw > 0 && vh > 0) {
+          camX.value = vw / 2 - pred.x
+          camY.value = vh / 2 - pred.y
+        }
+
+        // Tir prédit instantané à la cadence autorisée
+        const epochNow = Date.now()
+        if (ctrl.fire && epochNow >= pred.nextLocalShotAt) {
+          pred.nextLocalShotAt = epochNow + physics.fireCooldownMs
+          spawnLocalShotEffect()
+        }
+
+        // Synchronisation légère des états React (mini-carte, cachette, animation de pas)
+        if (now - lastUiSync > 90) {
+          lastUiSync = now
+          setLocalMoving((prev) => (prev !== isMoving ? isMoving : prev))
+          setMiniLocalPos({ x: pred.x, y: pred.y })
+          const inHideout = currentMap.hideouts.some(
+            (h) => pred.x >= h.x && pred.x <= h.x + h.w && pred.y >= h.y && pred.y <= h.y + h.h
+          )
+          setHiddenSelf((prev) => (prev !== inHideout ? inHideout : prev))
+        }
+      }
+
+      rafId = requestAnimationFrame(step)
+    }
+
+    rafId = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(rafId)
+  }, [status, map, localX, localY, localAngle, camX, camY, spawnLocalShotEffect])
+
+  // ── Connexion WebSocket ─────────────────────────────
   const connect = useCallback(async () => {
     const attempt = ++attemptRef.current
 
@@ -787,7 +1164,7 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     setMeId(null)
     setMap(null)
     setEffects([])
-    cameraInitRef.current = false
+    predRef.current.initialized = false
     socketRef.current?.close()
 
     const session = await loadSession()
@@ -818,11 +1195,29 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
       }
 
       switch (msg?.type) {
-        case 'joined':
+        case 'joined': {
           refreshedRef.current = false
+          const loadedMap: GameMap = msg.map
+          mapRef.current = loadedMap
+          obstaclesRef.current = [...loadedMap.walls, ...loadedMap.covers]
+          if (msg.physics) physicsRef.current = { ...DEFAULT_PHYSICS, ...msg.physics }
+
           playersRef.current = msg.players
           meIdRef.current = msg.you
-          setMap(msg.map)
+
+          const self = (msg.players as NetPlayer[]).find((p) => p.id === msg.you)
+          if (self) {
+            predRef.current.x = self.x
+            predRef.current.y = self.y
+            predRef.current.angle = self.a
+            predRef.current.initialized = true
+            localX.value = self.x
+            localY.value = self.y
+            localAngle.value = self.a
+            setMiniLocalPos({ x: self.x, y: self.y })
+          }
+
+          setMap(loadedMap)
           setMeId(msg.you)
           setPlayers(msg.players)
           setPoints(msg.active_points ?? 0)
@@ -830,34 +1225,61 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           setStatus('playing')
           setShowHint(true)
           break
+        }
 
-        case 'state':
-          playersRef.current = msg.players
-          setPlayers(msg.players)
+        case 'state': {
+          const list = msg.players as NetPlayer[]
+          playersRef.current = list
+          setPlayers(list)
+
+          // Réconciliation avec l'autorité serveur :
+          // Si le client a dévié des règles serveur, on ramène le soldat vers la position officielle.
+          const serverMe = list.find((p) => p.id === meIdRef.current)
+          if (serverMe && predRef.current.initialized) {
+            const errX = serverMe.x - predRef.current.x
+            const errY = serverMe.y - predRef.current.y
+            const dist = Math.hypot(errX, errY)
+
+            if (dist > 140) {
+              // Gros écart (ex. téléportation / rejet serveur) : recalage immédiat
+              predRef.current.x = serverMe.x
+              predRef.current.y = serverMe.y
+            } else if (dist > 18) {
+              // Léger écart réseau : correction douce sans à-coup visuel
+              predRef.current.x += errX * 0.25
+              predRef.current.y += errY * 0.25
+            }
+          }
           break
+        }
 
         case 'shot': {
-          // Lumière du tir : seulement quand quelqu'un tire
           const mine = msg.by === meIdRef.current
           const victims = (msg.hits as number[])
             .map((id) => playersRef.current.find((p) => p.id === id))
             .filter((p): p is NetPlayer => !!p)
             .map((p) => ({ x: p.x, y: p.y }))
 
-          const effect: ShotEffectData = {
-            id: ++effectIdRef.current,
-            x1: msg.x1, y1: msg.y1, x2: msg.x2, y2: msg.y2,
-            mine,
-            victims,
+          // Pour nos propres tirs, le trait a déjà été affiché localement à 0 ms ;
+          // on affiche uniquement l'impact rouge si on a touché un adversaire.
+          if (!mine || victims.length > 0) {
+            const effect: ShotEffectData = {
+              id: ++effectIdRef.current,
+              x1: msg.x1,
+              y1: msg.y1,
+              x2: msg.x2,
+              y2: msg.y2,
+              mine,
+              victims,
+            }
+            setEffects((prev) => [...prev.slice(-11), effect])
+            setTimeout(() => setEffects((prev) => prev.filter((e) => e.id !== effect.id)), 400)
           }
-          setEffects((prev) => [...prev.slice(-11), effect])
-          setTimeout(() => setEffects((prev) => prev.filter((e) => e.id !== effect.id)), 450)
 
-          if (mine) haptic('light')
           if ((msg.hits as number[]).includes(meIdRef.current ?? -1)) {
             haptic('medium')
-            flash.value = 0.6
-            flash.value = withTiming(0, { duration: 380 })
+            flash.value = 0.65
+            flash.value = withTiming(0, { duration: 360 })
           }
           break
         }
@@ -888,7 +1310,6 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           break
 
         case 'error':
-          // Token expiré : un renouvellement puis une nouvelle tentative
           if (msg.code === 'auth' && !refreshedRef.current) {
             refreshedRef.current = true
             refreshAccessToken().then((ok) => {
@@ -919,7 +1340,7 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
       setStatus((prev) => (prev === 'error' || prev === 'closed' || prev === 'ended' ? prev : 'closed'))
       setMessage((prev) => prev ?? 'Connexion perdue.')
     }
-  }, [runId, stakePoints, haptic, flash])
+  }, [runId, stakePoints, haptic, flash, localX, localY, localAngle])
 
   useEffect(() => {
     connect()
@@ -930,14 +1351,13 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     }
   }, [connect])
 
-  // Le conseil d'utilisation disparaît tout seul
   useEffect(() => {
     if (!showHint) return
     const timer = setTimeout(() => setShowHint(false), HINT_MS)
     return () => clearTimeout(timer)
   }, [showHint])
 
-  // ── Envoi des intentions (déplacement, visée, tir) ──
+  // ── Envoi des intentions au serveur ─────────────────
   const flush = useCallback(() => {
     const ws = socketRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN) return
@@ -951,7 +1371,6 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     lastSentRef.current = Date.now()
   }, [])
 
-  // Au plus un envoi toutes les 50 ms ; l'état le plus récent est toujours envoyé
   const pushInput = useCallback(
     (force: boolean) => {
       if (sendTimerRef.current) {
@@ -976,7 +1395,6 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
       const prev = controlsRef.current
       controlsRef.current = next
 
-      // Tir et relâchement partent tout de suite, sans attendre
       const urgent =
         next.fire !== prev.fire ||
         (next.dx === 0 && next.dy === 0 && (prev.dx !== 0 || prev.dy !== 0)) ||
@@ -987,12 +1405,13 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     [pushInput]
   )
 
-  // ── Soldats : un emplacement par joueur affiché ─────
+  // ── Emplacements des joueurs distants ───────────────
   const slotOf = useRef(new Map<number, number>())
 
-  const slotPlayers = useMemo(() => {
+  const remoteSlots = useMemo(() => {
+    const remotes = players.filter((p) => p.id !== meId)
     const assigned = slotOf.current
-    const ids = new Set(players.map((p) => p.id))
+    const ids = new Set(remotes.map((p) => p.id))
     for (const id of [...assigned.keys()]) {
       if (!ids.has(id)) assigned.delete(id)
     }
@@ -1000,43 +1419,20 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
     const used = new Set(assigned.values())
     const result: (NetPlayer | null)[] = Array(SLOT_COUNT).fill(null)
 
-    for (const p of players) {
+    for (const p of remotes) {
       let slot = assigned.get(p.id)
       if (slot === undefined) {
         slot = Array.from({ length: SLOT_COUNT }, (_, i) => i).find((i) => !used.has(i))
-        if (slot === undefined) continue   // plus d'emplacement libre
+        if (slot === undefined) continue
         assigned.set(p.id, slot)
         used.add(slot)
       }
       result[slot] = p
     }
     return result
-  }, [players])
+  }, [players, meId])
 
   const me = useMemo(() => players.find((p) => p.id === meId) ?? null, [players, meId])
-
-  // Je suis dans une cachette : les autres ne me voient pas
-  const hiddenSelf = useMemo(() => {
-    if (!me || !map || me.d === 1) return false
-    return map.hideouts.some((h) => me.x >= h.x && me.x <= h.x + h.w && me.y >= h.y && me.y <= h.y + h.h)
-  }, [me, map])
-
-  // ── Caméra : centrée sur mon soldat ─────────────────
-  useEffect(() => {
-    if (!me || view.w === 0 || view.h === 0) return
-
-    const targetX = view.w / 2 - me.x
-    const targetY = view.h / 2 - me.y
-
-    if (!cameraInitRef.current) {
-      camX.value = targetX
-      camY.value = targetY
-      cameraInitRef.current = true
-    } else {
-      camX.value = withTiming(targetX, { duration: SMOOTH_MS, easing: Easing.linear })
-      camY.value = withTiming(targetY, { duration: SMOOTH_MS, easing: Easing.linear })
-    }
-  }, [me?.x, me?.y, view.w, view.h, camX, camY])
 
   const cameraTransform = useDerivedValue(() => [
     { translateX: camX.value },
@@ -1059,32 +1455,38 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
   return (
     <GestureHandlerRootView style={styles.root}>
       <View style={styles.root} onLayout={onLayout}>
-        {/* ── Le champ de bataille (Skia) ───────────── */}
+        {/* ── Champ de bataille (Skia) ──────────────── */}
         {playing && map ? (
           <Canvas style={StyleSheet.absoluteFill}>
             <Group transform={cameraTransform}>
               <MapLayer map={map} />
 
-              {slotPlayers.map((p, i) => (
-                <SoldierSlot
-                  key={i}
-                  player={p}
-                  isMe={!!p && p.id === meId}
-                  hiddenSelf={!!p && p.id === meId && hiddenSelf}
-                />
+              {remoteSlots.map((p, i) => (
+                <RemoteSoldierSlot key={i} player={p} />
               ))}
+
+              {me ? (
+                <LocalSoldier
+                  localX={localX}
+                  localY={localY}
+                  localAngle={localAngle}
+                  moving={localMoving}
+                  dead={me.d === 1}
+                  hiddenSelf={hiddenSelf}
+                />
+              ) : null}
 
               {effects.map((e) => (
                 <ShotEffect key={e.id} shot={e} />
               ))}
             </Group>
 
-            {/* Atmosphère : bords assombris */}
+            {/* Vignette atmosphérique */}
             <Rect x={0} y={0} width={view.w} height={view.h}>
               <RadialGradient
                 c={vec(view.w / 2, view.h / 2)}
-                r={Math.max(view.w, view.h) * 0.72}
-                colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.6)']}
+                r={Math.max(view.w, view.h) * 0.74}
+                colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.58)']}
               />
             </Rect>
           </Canvas>
@@ -1096,18 +1498,22 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
             pointerEvents="none"
             style={[styles.world, { width: map.width, height: map.height }, worldStyle]}
           >
-            {slotPlayers.map((p, i) => (
-              <NameTag
-                key={i}
-                player={p}
-                isMe={!!p && p.id === meId}
-                hiddenSelf={!!p && p.id === meId && hiddenSelf}
-              />
+            {remoteSlots.map((p, i) => (
+              <RemoteNameTag key={i} player={p} />
             ))}
+            {me ? (
+              <LocalNameTag
+                name={me.name}
+                localX={localX}
+                localY={localY}
+                dead={me.d === 1}
+                hiddenSelf={hiddenSelf}
+              />
+            ) : null}
           </Animated.View>
         ) : null}
 
-        {/* ── Éclat rouge quand je suis touché ──────── */}
+        {/* ── Éclat rouge quand touché ──────────────── */}
         {playing ? (
           <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, flashStyle]}>
             <LinearGradient
@@ -1117,7 +1523,7 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           </Animated.View>
         ) : null}
 
-        {/* ── Commandes (joysticks, boutons FEU) ────── */}
+        {/* ── Commandes ─────────────────────────────── */}
         {playing ? (
           <Tabs1Controls
             width={view.w}
@@ -1127,19 +1533,15 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           />
         ) : null}
 
-        {/* ── Conseil d'utilisation ─────────────────── */}
+        {/* ── Conseil rapide ────────────────────────── */}
         {playing && showHint ? (
           <Animated.View
-            entering={FadeIn.duration(300)}
-            exiting={FadeOut.duration(300)}
+            entering={FadeIn.duration(250)}
+            exiting={FadeOut.duration(250)}
             pointerEvents="none"
             style={styles.hintWrap}
           >
-            <Text style={styles.hintText}>Moitié gauche : se déplacer   ·   Moitié droite : viser</Text>
-            <Text style={styles.hintText}>Bouton FEU : tirer (maintenir pour continuer)</Text>
-            {Platform.OS === 'web' ? (
-              <Text style={styles.hintText}>Clavier : ZQSD / flèches pour avancer, espace pour tirer</Text>
-            ) : null}
+            <Text style={styles.hintText}>Gauche : se déplacer   ·   Droite : viser   ·   FEU : tirer</Text>
           </Animated.View>
         ) : null}
 
@@ -1166,7 +1568,7 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
           </View>
         ) : null}
 
-        {/* ── Barre du haut ─────────────────────────── */}
+        {/* ── HUD haut ──────────────────────────────── */}
         <View style={[styles.hud, { top: insets.top + 8 }]} pointerEvents="box-none">
           <Pressable onPress={onClose} style={styles.hudButton}>
             <Text style={styles.hudButtonText}>← Quitter</Text>
@@ -1195,8 +1597,8 @@ export default function Tabs1Game({ runId, runName, stakePoints, onClose }: TabP
 
         {/* ── Mini-carte ────────────────────────────── */}
         {playing && map ? (
-          <View style={[styles.miniMapWrap, { top: insets.top + 56 }]} pointerEvents="none">
-            <MiniMap map={map} players={players} meId={meId} />
+          <View style={[styles.miniMapWrap, { top: insets.top + 54 }]} pointerEvents="none">
+            <MiniMap map={map} players={players} meId={meId} localPos={miniLocalPos} />
           </View>
         ) : null}
       </View>
@@ -1212,7 +1614,6 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
 
-  // Noms des joueurs (même repère que le monde)
   world: {
     position: 'absolute',
     left: 0,
@@ -1222,40 +1623,40 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 0,
     top: 0,
-    width: 120,
+    width: 130,
     alignItems: 'center',
   },
   tagText: {
     color: COLORS.muted,
     fontSize: 12,
     fontWeight: '700',
-    textShadowColor: 'rgba(0,0,0,0.8)',
+    textShadowColor: 'rgba(0,0,0,0.9)',
     textShadowRadius: 3,
   },
   tagTextMe: {
     color: COLORS.gold,
   },
 
-  // Conseil
   hintWrap: {
     position: 'absolute',
     left: 24,
     right: 24,
-    top: '58%',
+    top: '62%',
     alignItems: 'center',
   },
   hintText: {
     color: COLORS.text,
-    fontSize: 14,
-    lineHeight: 22,
+    fontSize: 13,
     fontWeight: '700',
     textAlign: 'center',
     opacity: 0.9,
-    textShadowColor: 'rgba(0,0,0,0.8)',
-    textShadowRadius: 4,
+    backgroundColor: 'rgba(8,8,14,0.6)',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    overflow: 'hidden',
   },
 
-  // Connexion / erreur / fin
   overlay: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: COLORS.bg,
@@ -1296,7 +1697,6 @@ const styles = StyleSheet.create({
     fontWeight: '800',
   },
 
-  // Barre du haut
   hud: {
     position: 'absolute',
     left: 16,
@@ -1311,7 +1711,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     borderWidth: 1,
     borderColor: COLORS.line,
-    backgroundColor: 'rgba(8,8,14,0.7)',
+    backgroundColor: 'rgba(8,8,14,0.75)',
   },
   hudButtonText: {
     color: COLORS.text,
@@ -1326,7 +1726,7 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     borderWidth: 1,
     borderColor: COLORS.line,
-    backgroundColor: 'rgba(8,8,14,0.7)',
+    backgroundColor: 'rgba(8,8,14,0.75)',
   },
   hudPoints: {
     color: COLORS.gold,
@@ -1339,7 +1739,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
 
-  // Mini-carte
   miniMapWrap: {
     position: 'absolute',
     right: 16,
@@ -1347,7 +1746,7 @@ const styles = StyleSheet.create({
   miniMap: {
     borderWidth: 1,
     borderColor: COLORS.line,
-    backgroundColor: 'rgba(8,8,14,0.72)',
+    backgroundColor: 'rgba(8,8,14,0.75)',
     overflow: 'hidden',
   },
 })
